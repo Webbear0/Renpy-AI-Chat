@@ -24,6 +24,31 @@ define gui.show_name = True
 define config.version = "1.0"
 
 
+## 本游戏是自定义聊天界面（call screen + 后台线程实时写 messages），不使用
+## Ren'Py 的对话回退。关闭回退，避免滚轮上滑 / PageUp 触发回退导致状态错乱。
+
+define config.rollback_enabled = False
+
+
+## 本游戏使用自己的会话文件（chat_sessions/*.json）保存聊天进度，不使用 Ren'Py
+## 内置存档：内置自动存档 / 退出前存档会把流式“生成中”的瞬时状态存进存档，
+## 读档后没有后台线程，界面会永久卡在“GM 正在生成回复…”。
+## 关闭自动存档、快速存档与退出时自动存档，并在 navigation 中隐藏
+## 「历史 / 保存 / 读取游戏」入口（见 screens.rpy）。
+define config.has_autosave = False
+define config.autosave_frequency = None
+define config.autosave_on_quit = False
+define config.has_quicksave = False
+
+## 彻底关闭 Ren'Py 默认游戏菜单入口（Esc / 鼠标右键）。
+## gui.init() 会在 init -2 把 _game_menu_screen 默认设成 "save_screen"，只隐藏
+## navigation 里的按钮仍能通过 Esc / 右键进入内置存档界面；生成中点进去读档会绕过
+## chat_busy 忙锁并与后台线程冲突。这里在 init 0 显式设为 None，使 Esc / 右键不再
+## 打开默认菜单（ShowMenu("preferences") 这类显式指定的界面不受影响）。
+## 返回标题菜单请用聊天顶栏的「标题」按钮（见 chat_screen.rpy）。
+define _game_menu_screen = None
+
+
 ## 放置在游戏内“关于”屏幕上的文本。将文本放在三个引号之间，并在段落之间留出空
 ## 行。
 
@@ -172,6 +197,10 @@ init python:
     build.classify('**/.**', None)
     build.classify('**/#**', None)
     build.classify('**/thumbs.db', None)
+
+    ## 发布包中不包含已经不再使用的旧版精简字体（界面已改用 NotoSansSC-Regular.otf），
+    ## 避免把无用资源打进安装包。
+    build.classify('game/SourceHanSansLite.ttf', None)
 
     ## 若要封装文件，需将其列为“archive”。
 
