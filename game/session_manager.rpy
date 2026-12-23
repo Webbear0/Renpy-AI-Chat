@@ -94,6 +94,7 @@ init python:
             "player_name": str(data.get("player_name") or "冒险者"),
             "persona_id": str(data.get("persona_id") or "default"),
             "persona_description": str(data.get("persona_description") or ""),
+            "persona_description_present": ("persona_description" in data),
             "prompt": str(data.get("prompt") or ""),
             "prompt_source": str(data.get("prompt_source") or ""),
             "character_name": str(data.get("character_name") or "AI"),
@@ -159,7 +160,7 @@ init python:
                 "updated": rec["updated"],
                 "created": rec["created"],
                 "message_count": count,
-                "character_name": rec["character_name"],
+                "character_name": (rec["group_name"] or "群聊") if rec.get("is_group") else rec["character_name"],
                 "preview": preview,
                 "is_active": rec["id"] == active_id,
                 "has_summary": bool(rec["memory_summary"].strip()),
@@ -302,6 +303,9 @@ init python:
         if not title:
             renpy.notify("会话标题不能为空")
             return
+        if not (persistent.current_session_id or ""):
+            renpy.notify("当前没有可重命名的会话（已删除的会话不会自动恢复）")
+            return
         rec = save_current_session()
         if not rec:
             return
@@ -351,6 +355,7 @@ init python:
             store.group_turn_index = 0
             persistent.system_prompt = rec["prompt"]
             persistent.prompt_source = rec["prompt_source"]
+            persistent.prompt_sync_locked = True
             store.active_system_prompt = rec["prompt"]
             store.active_prompt_source = rec["prompt_source"]
             persistent.character_name = rec["character_name"] or "AI"
@@ -363,7 +368,9 @@ init python:
         if rec["persona_id"]:
             persistent.current_persona_id = rec["persona_id"]
         persona_snapshot = rec.get("persona_description") or ""
-        if not persona_snapshot:
+        ## 新会话即使快照为空也写了 persona_description 字段：空就是空，
+        ## 不能回退到当前人设文件的最新描述（那会悄悄改变旧会话）。
+        if not rec.get("persona_description_present"):
             ## 兼容旧会话 JSON（没有 persona_description 字段）：只能回退到当前人设文件。
             try:
                 persona_snapshot = (get_active_persona().get("description") or "").strip()
@@ -430,6 +437,7 @@ init python:
             store.memory_summary_count = 0
             store.memory_summary_updated = ""
             store.memory_summary_error = ""
+            store.group_turn_index = 0
             rec = start_new_session()
             if not rec:
                 renpy.restart_interaction()

@@ -159,6 +159,8 @@ init python:
             chunks = _png_parse_chunks(png_placeholder_bytes())
 
         payload = base64.b64encode(json.dumps(card_obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        if len(payload) > PNG_TEXT_MAX_ENCODED:
+            raise ValueError("角色卡数据过长，无法写入 PNG 文本块（超过 1.5 MB 编码上限）")
         chunk = _png_text_chunk(keyword, payload)
 
         out = [PNG_SIGNATURE]

@@ -192,17 +192,17 @@ init python:
             return
         last = msgs[-1]
         ensure_swipe_fields(last)
+        cands = last["candidates"]
+        total = len(cands)
+        if total <= 1:
+            renpy.notify("当前只有一个候选；点「重新生成」可增加候选")
+            return
         eligible_before = _visible_dialog_count(msgs)
         try:
             if eligible_before > 0 and int(getattr(store, "memory_summary_count", 0) or 0) >= eligible_before:
                 _clear_summary_after_message_change()
         except Exception:
             pass
-        cands = last["candidates"]
-        total = len(cands)
-        if total <= 1:
-            renpy.notify("当前只有一个候选；点「重新生成」可增加候选")
-            return
         idx = (message_swipe_index(last) + delta) % total
         last["cand_index"] = idx
         last["content"] = cands[idx]
@@ -353,13 +353,20 @@ init python:
             renpy.notify("只能从 AI 回复处创建分支")
             return
 
-        # 先把当前会话按完整消息保存
-        save_current_session()
+        # 先把当前会话按完整消息保存；当前会话已被删除时不要借 save 自动
+        # 创建一个“复活”的父会话，分支只应产生一条新记录。
+        if persistent.current_session_id or "":
+            save_current_session()
         base_title = get_current_session_title()
         branch_title = (base_title[:20] + " / 分支")[:30]
         prefix = copy_messages(msgs[:index + 1])
         prefix_eligible = sum(1 for m in prefix if is_dialog_visible_msg(m))
+        saved_summary = None
         if prefix_eligible < int(getattr(store, "memory_summary_count", 0) or 0):
+            saved_summary = (
+                store.memory_summary, store.memory_summary_count,
+                store.memory_summary_updated, getattr(store, "memory_summary_error", ""),
+            )
             store.memory_summary = ""
             store.memory_summary_count = 0
             store.memory_summary_updated = ""
@@ -367,6 +374,9 @@ init python:
 
         rec = create_branch_session(prefix, branch_title)
         if not rec:
+            if saved_summary is not None:
+                (store.memory_summary, store.memory_summary_count,
+                 store.memory_summary_updated, store.memory_summary_error) = saved_summary
             return
         store.messages = prefix
         store.is_thinking = False

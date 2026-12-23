@@ -45,6 +45,11 @@ init python:
     # 避免每个分片都整屏重建导致长对话卡顿。
     STREAM_REFRESH_INTERVAL = 0.05
 
+    # 防御异常/恶意网关的资源上限（正常模型回复远小于这些值）。
+    SSE_MAX_LINE_BYTES = 1024 * 1024
+    SSE_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+    SSE_MAX_EVENT_CHARS = 1024 * 1024
+
     # 仅存在于当前进程的运行态标记：挂在独立模块上（sys.modules），不进入 Ren'Py 存档、
     # 不受读档回滚影响，用来区分“确实有后台线程在跑”与“存档里残留的生成中状态”。
     _chat_runtime = sys.modules.get("renpy_ai_chat_runtime")
@@ -159,13 +164,15 @@ init python:
         setattr(persistent, field_name, text)
         if field_name == "system_prompt":
             # 整段替换提示词后，不再沿用旧角色卡的名字与开场白
-            reset_character_identity()
+            persistent.prompt_source = "剪贴板"
+            persistent.prompt_sync_locked = False
+            reset_character_identity_for_draft()
 
     def apply_system_prompt():
         """
         将设置中修改的 System Prompt 立即应用到当前游戏存档。
         更新 messages[0] 的内容。本软件不内置任何提示词：
-        提示词为空时不应用，也不会自动补一段默认设定。
+        主提示词为空且没有其他可用组装器条目时不应用，也不会自动补默认设定。
         注意：主菜单也能打开「设置」，此时 default 变量尚未初始化，
         所以用 getattr 安全取值。
         """
@@ -181,9 +188,14 @@ init python:
         if len(sp) > MAX_PROMPT_CHARS:
             renpy.notify("System Prompt 超过 %d 字符上限，请精简后再应用" % MAX_PROMPT_CHARS)
             return
-        if not sp.strip():
+        if not sp.strip() and not prompt_assembler_has_prompt():
             renpy.notify("System Prompt 为空：请先导入 .md 或填写设定")
             return
+
+        ## 草稿里的提示词来源变了（库文件 / Markdown / 剪贴板 / 清空）：现在才
+        ## 真正提交角色身份重置；单纯编辑同一角色卡的提示词不会换掉角色名。
+        if (persistent.prompt_source or "") != (getattr(store, "active_prompt_source", "") or ""):
+            reset_character_identity()
 
         name = getattr(store, "player_name", "") or "冒险者"
         char_name = persistent.character_name or "AI"
@@ -893,7 +905,7 @@ init python:
                 msgs_now = getattr(store, "messages", None)
                 last_msg = msgs_now[-1] if msgs_now else None
                 last_err = bool(last_msg and is_error_assistant_msg(last_msg))
-                if not last_err and not stopped:
+                if not last_err and not stopped and not getattr(store, "cancel_generation", False):
                     maybe_auto_summarize(job_session_id)
             except Exception:
                 store.is_summarizing = False
@@ -1038,8 +1050,46 @@ init python:
             _ACTIVE_STREAM["token"] = token
 
             with response:
+                bytes_read = [0]
+
+                def _remaining_time():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "等待 API 回复超过总时限（%d 秒），已中止本次生成。" % timeout_seconds
+                        )
+                    return remaining
+
+                def _prepare_socket_read():
+                    remaining = _remaining_time()
+                    try:
+                        response.fp.raw._sock.settimeout(max(0.05, remaining))
+                    except Exception:
+                        pass
+
+                def _readline_bounded():
+                    """一次带总 deadline、单行和总字节上限的读取。
+
+                    必须在原始行读取层设置剩余 socket 超时，不能只在完整 SSE
+                    事件之间检查：否则只发 data: 行却不发空行时事件永不出队。
+                    """
+                    _prepare_socket_read()
+                    raw_line = response.readline(SSE_MAX_LINE_BYTES + 1)
+                    if not raw_line:
+                        return b""
+                    if len(raw_line) > SSE_MAX_LINE_BYTES:
+                        raise RuntimeError("SSE 单行超过 1 MB 上限，已中止读取。")
+                    bytes_read[0] += len(raw_line)
+                    if bytes_read[0] > SSE_MAX_RESPONSE_BYTES:
+                        raise RuntimeError("SSE 响应超过 4 MB 上限，已中止读取。")
+                    _remaining_time()
+                    return raw_line
+
                 first_line = None
-                for raw in response:
+                while True:
+                    raw = _readline_bounded()
+                    if not raw:
+                        break
                     if _is_stale() or getattr(store, "cancel_generation", False):
                         return
                     text_line = raw.decode("utf-8", "replace").rstrip("\r\n")
@@ -1053,7 +1103,18 @@ init python:
 
                 # 兼容 HTTP 200 但网关忽略 stream:true，直接返回普通 OpenAI JSON 的情况。
                 if not first_line.startswith(("data:", "event:", "id:", "retry:", ":")):
-                    raw_rest = response.read(1024 * 1024 + 1)
+                    chunks = []
+                    remaining_bytes = 1024 * 1024 + 1
+                    while remaining_bytes > 0:
+                        _prepare_socket_read()
+                        reader = getattr(response, "read1", None)
+                        part = reader(min(65536, remaining_bytes)) if reader is not None else response.read(1)
+                        if not part:
+                            break
+                        chunks.append(part)
+                        remaining_bytes -= len(part)
+                        _remaining_time()
+                    raw_rest = b"".join(chunks)
                     if len(raw_rest) > 1024 * 1024:
                         yield _LLMStreamError("[错误] 网关返回了过大的非流式响应，已中止读取。")
                         return
@@ -1082,18 +1143,23 @@ init python:
 
                 def _lines():
                     yield first_line
-                    for raw in response:
+                    while True:
+                        raw = _readline_bounded()
+                        if not raw:
+                            return
                         if _is_stale() or getattr(store, "cancel_generation", False):
                             return
                         yield raw.decode("utf-8", "replace").rstrip("\r\n")
 
                 def _events():
                     pending = []
+                    pending_chars = 0
                     for line in _lines():
                         if line == "":
                             if pending:
                                 yield "\n".join(pending)
                                 pending = []
+                                pending_chars = 0
                             continue
                         if line.startswith(":"):
                             continue
@@ -1102,6 +1168,9 @@ init python:
                             if value.startswith(" "):
                                 value = value[1:]
                             pending.append(value)
+                            pending_chars += len(value) + 1
+                            if pending_chars > SSE_MAX_EVENT_CHARS:
+                                raise RuntimeError("单个 SSE 事件的数据超过 1 MB 上限，已中止读取。")
                     if pending:
                         yield "\n".join(pending)
 

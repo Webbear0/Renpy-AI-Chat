@@ -37,6 +37,14 @@ init python:
         "摘要不超过 800 字。"
     )
 
+    def _memory_summary_output_tokens():
+        """摘要请求自己的输出预算，不跟随聊天回复的 max_tokens 一起缩到 256。"""
+        try:
+            ctx = int(get_generation_params()["context_budget"])
+        except Exception:
+            ctx = 8192
+        return max(256, min(1200, ctx - 256))
+
     def chat_busy():
         """AI 正在生成回复或正在整理长期记忆：此时拒绝新的生成 / 编辑 / 切换操作。"""
         return bool(getattr(store, "is_thinking", False) or getattr(store, "is_summarizing", False))
@@ -146,7 +154,7 @@ init python:
         player_label = getattr(store, "player_name", "") or "冒险者"
         char_label = persistent.character_name or "AI"
         gen = get_generation_params()
-        summary_max_tokens = max(256, min(1200, int(gen["max_tokens"])))
+        summary_max_tokens = _memory_summary_output_tokens()
         input_budget = max(256, int(gen["context_budget"]) - summary_max_tokens - 16)
         sys_msg = {"role": "system", "content": MEMORY_SUMMARY_SYSTEM_PROMPT}
         base_user = ""
@@ -223,12 +231,13 @@ init python:
             "model": api_model,
             "messages": payload,
             "temperature": temperature,
-            "max_tokens": max(256, min(1200, int(gen["max_tokens"]))),
+            "max_tokens": _memory_summary_output_tokens(),
             "stream": False,
         }
         if sum(message_tokens(m) for m in payload) + request_body["max_tokens"] > int(gen["context_budget"]):
             raise ValueError("摘要请求超出当前上下文预算，请精简摘要或调大上下文预算。")
         data = json.dumps(request_body, ensure_ascii=False).encode("utf-8")
+        deadline = time.monotonic() + gen["timeout"]
         try:
             req = urllib.request.Request(url=api_url, data=data, method="POST")
             req.add_header("Content-Type", "application/json")
@@ -236,7 +245,26 @@ init python:
             ctx = ssl.create_default_context()
             # 走统一的 _safe_urlopen：保留证书校验，并拒绝把 API Key 转发到跨站 / 明文重定向
             with _safe_urlopen(req, gen["timeout"], ctx) as response:
-                raw_bytes = response.read(MEMORY_RESPONSE_MAX_BYTES + 1)
+                chunks = []
+                total = 0
+                while total <= MEMORY_RESPONSE_MAX_BYTES:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("摘要请求超过总等待时限（%d 秒）" % gen["timeout"])
+                    try:
+                        response.fp.raw._sock.settimeout(max(0.05, remaining))
+                    except Exception:
+                        pass
+                    reader = getattr(response, "read1", None)
+                    if reader is not None:
+                        part = reader(65536)
+                    else:
+                        part = response.read(1)
+                    if not part:
+                        break
+                    chunks.append(part)
+                    total += len(part)
+                raw_bytes = b"".join(chunks)
             if len(raw_bytes) > MEMORY_RESPONSE_MAX_BYTES:
                 raise ValueError("摘要接口响应超过 2 MB 上限")
             raw = raw_bytes.decode("utf-8")
@@ -244,7 +272,16 @@ init python:
             choices = result.get("choices") or []
             if not choices:
                 raise ValueError("API 没有返回摘要内容")
-            message = choices[0].get("message") or {}
+            choice = choices[0] if isinstance(choices[0], builtins.dict) else {}
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "length":
+                raise ValueError(
+                    "摘要被 max_tokens 截断，本次未保存摘要，也未推进已覆盖条数；"
+                    "请缩短新增对话或调大上下文预算后重试。"
+                )
+            if finish_reason and finish_reason != "stop":
+                raise ValueError("摘要没有正常结束（finish_reason=%s），未保存。" % finish_reason)
+            message = choice.get("message") or {}
             text = (message.get("content") or "").strip()
             if not text:
                 raise ValueError("API 返回了空摘要")
@@ -259,6 +296,8 @@ init python:
             raise ValueError("HTTP %s：%s" % (e.code, tail))
         except urllib.error.URLError as e:
             raise ValueError("无法连接 API 服务器：%s" % (e.reason,))
+        except TimeoutError as e:
+            raise ValueError("摘要请求超过总等待时限（%d 秒）" % gen["timeout"])
         except ValueError:
             raise
         except Exception as e:
@@ -337,6 +376,8 @@ init python:
 
     def maybe_auto_summarize(expected_session=None):
         # 在 AI 回复线程的 finally 中调用：未摘要可见消息达到阈值时同步整理一次
+        if getattr(store, "cancel_generation", False):
+            return False
         settings = get_memory_settings()
         if not settings["auto"]:
             return False

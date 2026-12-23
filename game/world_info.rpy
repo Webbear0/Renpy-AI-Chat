@@ -55,10 +55,14 @@ init python:
             v = default
         return max(lo, min(hi, v))
 
-    def _wi_split_keys(value):
+    def _wi_split_keys(value, regex=False):
         """把关键词文本（逗号、顿号、分号、换行分隔）或列表清洗成去重列表。"""
         if isinstance(value, builtins.list):
             raw = list(value)
+        elif regex:
+            ## 正则自身可能包含逗号、分号或括号量词；编辑正则条目时只按换行分隔，
+            ## 不能让 “Drag(on|ons), \\d+” 被拆成两个失效的正则。
+            raw = str(value or "").splitlines()
         else:
             raw = re.split(r"[,，、;；\n]+", str(value or ""))
         keys = []
@@ -173,19 +177,30 @@ init python:
         if not body:
             renpy.notify("条目内容不能为空")
             return
-        keys = _wi_split_keys(keys_text)
-        secondary = _wi_split_keys(secondary_text)
+        entries = get_world_info_entries()
+        target = str(entry_id or "").strip()
+        existing_target = None
+        for existing in entries:
+            if target and existing.get("id") == target:
+                existing_target = existing
+                break
+        ## 世界书编辑器没有正则/大小写开关，编辑已导入条目时必须原样保留这些
+        ## 匹配设置，并按正则规则解析关键词文本（换行分隔，不在逗号处拆）。
+        use_regex = bool((existing_target or {}).get("use_regex", False))
+        case_sensitive = bool((existing_target or {}).get("case_sensitive", False))
+        keys = _wi_split_keys(keys_text, regex=use_regex)
+        secondary = _wi_split_keys(secondary_text, regex=use_regex)
         if not constant and not keys:
             renpy.notify("非常驻条目至少填写一个关键词")
             return
 
-        entries = get_world_info_entries()
-        target = str(entry_id or "").strip()
         fields = {
             "comment": comment,
             "keys": keys,
             "secondary_keys": secondary,
             "logic": logic,
+            "use_regex": use_regex,
+            "case_sensitive": case_sensitive,
             "constant": bool(constant),
             "enabled": True,
             "order": _wi_int(order, 0, 999, 100),
@@ -325,8 +340,38 @@ init python:
         roll = int(digest[:8], 16) % 100
         return roll < prob
 
-    def _wi_entry_matches(entry, folded_text):
-        return _wi_entry_matches_text(entry, folded_text, folded_text)
+    _WI_REGEX_CACHE = {}
+
+    def _wi_regex_is_safe(pattern):
+        """对一个本地世界书正则做保守的 ReDoS 限制。
+
+        重点是拒绝把量词作用在分组上（如 (a+)+$、(.*a){20}）以及环视/反向
+        引用；它们最容易在 UI 每次重绘时把主线程拖死。只允许不含这些结构的
+        常用字面量/字符类/简单分支正则。
+        """
+        pattern = str(pattern or "")
+        if not pattern or len(pattern) > 512:
+            return False
+        if re.search(r"\\[1-9]|\(\?(?:[=!]|<[=!])", pattern):
+            return False
+        if re.search(r"\)\s*(?:[*+?]|\{\d+(?:,\d*)?\})", pattern):
+            return False
+        return True
+
+    def _wi_compile_regex(pattern, case_sensitive):
+        cache_key = (str(pattern), bool(case_sensitive))
+        if cache_key in _WI_REGEX_CACHE:
+            return _WI_REGEX_CACHE[cache_key]
+        compiled = None
+        if _wi_regex_is_safe(pattern):
+            try:
+                compiled = re.compile(str(pattern), 0 if case_sensitive else re.IGNORECASE)
+            except re.error:
+                compiled = None
+        if len(_WI_REGEX_CACHE) > 512:
+            _WI_REGEX_CACHE.clear()
+        _WI_REGEX_CACHE[cache_key] = compiled
+        return compiled
 
     def _wi_entry_matches_text(entry, folded_text, raw_text):
         # folded_text 为 casefold 后的窗口文本，raw_text 为原文（正则/区分大小写用）。
@@ -343,11 +388,11 @@ init python:
             if not key:
                 return False
             if use_regex:
-                try:
-                    return re.search(key, raw_text or "", 0 if case_sensitive else re.IGNORECASE) is not None
-                except re.error:
-                    return False
-            return key in ((raw_text or "") if case_sensitive else (folded_text or ""))
+                compiled = _wi_compile_regex(key, case_sensitive)
+                return bool(compiled and compiled.search(raw_text or ""))
+            if case_sensitive:
+                return key in (raw_text or "")
+            return key.casefold() in (folded_text or "")
 
         if not any(_hit(k) for k in keys):
             return False
@@ -499,6 +544,36 @@ init python:
         else:
             enabled = _wi_bool(enabled, True)
         scan_depth = raw.get("scanDepth", raw.get("scan_depth", 0)) or 0
+        extensions = raw.get("extensions") if isinstance(raw.get("extensions"), builtins.dict) else {}
+        case_value = raw.get("case_sensitive", raw.get("caseSensitive", extensions.get("case_sensitive")))
+        case_sensitive = _wi_bool(case_value, False)
+        use_regex = _wi_bool(raw.get("use_regex"), False)
+
+        ## SillyTavern 原生的 /pattern/flags 只在其 key 列表里出现。把所有此类
+        ## 关键词转成 Python 正则，并用内联 flag 保持 i/m/s 语义。
+        converted_keys = []
+        regex_flags_seen = False
+        for item in keys:
+            text = str(item)
+            converted = False
+            if len(text) >= 3 and text.startswith("/"):
+                close = text.rfind("/")
+                if close > 0:
+                    flags = text[close + 1:].lower()
+                    if all(ch in "ims" for ch in flags):
+                        pattern = text[1:close]
+                        if flags:
+                            pattern = "(?%s:%s)" % (flags, pattern)
+                        converted_keys.append(pattern)
+                        regex_flags_seen = True
+                        converted = True
+            if not converted:
+                converted_keys.append(text)
+        if regex_flags_seen:
+            keys = converted_keys
+            use_regex = True
+            ## 内联 flag 已固定每个正则的 i/m/s；避免外层 IGNORECASE 破坏 /x/ 语义。
+            case_sensitive = True
         return {
             "comment": raw.get("comment") or raw.get("name") or "",
             "keys": keys,
@@ -506,8 +581,8 @@ init python:
             "logic": logic,
             "constant": _wi_bool(raw.get("constant"), False),
             "enabled": enabled,
-            "use_regex": _wi_bool(raw.get("use_regex"), False),
-            "case_sensitive": _wi_bool(raw.get("case_sensitive"), False),
+            "use_regex": use_regex,
+            "case_sensitive": case_sensitive,
             "order": _wi_int(raw.get("order", raw.get("insertion_order", 100)), 0, 999, 100),
             "probability": _wi_int(raw.get("probability", 100), 0, 100, 100),
             "scan_depth": _wi_int(scan_depth, 0, 40, 0),
@@ -531,8 +606,19 @@ init python:
 
         entries = get_world_info_entries()
         signatures = set()
+        def _wi_duplicate_signature(e):
+            return (
+                tuple(e.get("keys") or []), tuple(e.get("secondary_keys") or []),
+                e.get("logic") or "any", bool(e.get("constant", False)),
+                bool(e.get("enabled", True)),
+                int(e.get("order") if e.get("order") is not None else 100),
+                int(e.get("probability", 100) if e.get("probability") is not None else 100),
+                int(e.get("scan_depth", 0) or 0), bool(e.get("use_regex", False)),
+                bool(e.get("case_sensitive", False)), (e.get("content") or "").strip(),
+            )
+
         for e in entries:
-            signatures.add((tuple(e["keys"]), tuple(e["secondary_keys"]), bool(e["constant"]), e["content"].strip()))
+            signatures.add(_wi_duplicate_signature(e))
 
         added = 0
         skipped = 0
@@ -548,7 +634,7 @@ init python:
             if not entry:
                 skipped += 1
                 continue
-            signature = (tuple(entry["keys"]), tuple(entry["secondary_keys"]), bool(entry["constant"]), entry["content"].strip())
+            signature = _wi_duplicate_signature(entry)
             if signature in signatures:
                 skipped += 1
                 continue
@@ -598,10 +684,10 @@ init python:
         except Exception:
             return default
 
-    def wi_edit_joined(entry, key):
+    def wi_edit_joined(entry, key, regex=False):
         if not isinstance(entry, builtins.dict):
             return ""
-        return ", ".join(entry.get(key) or [])
+        return ("\n" if regex else ", ").join(str(x) for x in (entry.get(key) or []))
 
 
 
@@ -874,8 +960,9 @@ screen world_info_editor(entry=None):
     add "#121212"
 
     default wi_comment = (entry or {}).get("comment", "")
-    default wi_keys = wi_edit_joined(entry, "keys")
-    default wi_secondary = wi_edit_joined(entry, "secondary_keys")
+    default wi_use_regex = bool((entry or {}).get("use_regex", False))
+    default wi_keys = wi_edit_joined(entry, "keys", wi_use_regex)
+    default wi_secondary = wi_edit_joined(entry, "secondary_keys", wi_use_regex)
     default wi_logic = (entry or {}).get("logic", "any")
     default wi_constant = bool((entry or {}).get("constant", False))
     default wi_order = wi_edit_value(entry, "order", 100)
@@ -955,7 +1042,10 @@ screen world_info_editor(entry=None):
 
             vbox:
                 spacing 3
-                text "关键词（逗号、顿号或换行分隔；最近消息中任一命中即触发）" color "#bdbdbd" size 16
+                if wi_use_regex:
+                    text "关键词（正则表达式，每行一个；编辑时保留导入的正则与大小写设置）" color "#bdbdbd" size 16
+                else:
+                    text "关键词（逗号、顿号或换行分隔；最近消息中任一命中即触发）" color "#bdbdbd" size 16
                 frame:
                     background "#2a2a2a"
                     xfill True

@@ -103,6 +103,10 @@ label start:
     ## 软件不内置提示词：必须导入 .md、使用提示词库 / 角色卡或手动填写后才能开始
     call system_prompt_entry
     python:
+        ## 兼容旧版本遗留的“提示词来源已不是角色卡，但角色名仍停在旧卡”的
+        ## 草稿状态：开新局时统一回到普通 AI 身份。
+        if not (persistent.prompt_source or "").startswith("角色卡："):
+            reset_character_identity()
         active_system_prompt = persistent.system_prompt or ""
         active_prompt_source = persistent.prompt_source or ""
         try:

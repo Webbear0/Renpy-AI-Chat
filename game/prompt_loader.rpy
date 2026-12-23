@@ -13,6 +13,8 @@
 
 # 最近一次导入 / 选用的提示词来源（文件名或“角色卡：名称”）
 default persistent.prompt_source = ""
+## 载入旧会话时锁住“自动回写提示词库”：旧快照不能覆盖用户后来更新的库正文。
+default persistent.prompt_sync_locked = False
 
 # 当前角色卡身份；未使用角色卡时角色名为 AI，开场白为空
 default persistent.character_name = "AI"
@@ -222,11 +224,13 @@ init python:
         now = datetime.datetime.now()
 
         holdouts = []
-        ## 每次渲染使用不可预测的暂存标记：用户正文里即使恰好写了旧的
-        ## "\x00M0\x00" 也不会被当成占位符替换或触发 IndexError。
-        token_prefix = "\x00R%X_M" % random.getrandbits(64)
+        ## 暂存标记由本次文本、会话与玩家/角色名确定性派生：既不会与用户写的
+        ## 旧占位符（\x00M0\x00）碰撞，又能让 {{pick:{{lastUserMessage}},x}}
+        ## 这类嵌套抽取在同一会话内保持稳定结果。
+        token_seed = "%s|%s|%s|%s" % (s, session_id, user, char)
+        token_prefix = "\x00R%s_M" % hashlib.sha1(token_seed.encode("utf-8", "surrogatepass")).hexdigest()[:16].upper()
         while token_prefix in s:
-            token_prefix = "\x00R%X_M" % random.getrandbits(64)
+            token_prefix += "X"
         holdout_re = re.compile(re.escape(token_prefix) + r"(\d+)\x00")
 
         def _holdout(value):
@@ -380,6 +384,16 @@ init python:
         persistent.character_first_message = ""
         persistent.character_card_file = ""
 
+    def reset_character_identity_for_draft():
+        """草稿操作只改设置；当前单聊里要等“应用到当前游戏”才换角色身份。
+
+        否则在设置里点“使用/导入/粘贴/清空”但没点应用时，顶部角色名、头像和
+        {{char}} 已经变成 AI，而活跃提示词快照还是旧角色卡。
+        """
+        if getattr(store, "messages", None) and not getattr(store, "is_group_chat", False):
+            return
+        reset_character_identity()
+
     def choose_markdown_file():
         """弹出文件选择框，只让用户选择 Markdown 提示词。"""
         return choose_file(
@@ -468,6 +482,8 @@ init python:
         把当前编辑后的提示词同步回它对应的库文件。
         只对来源是 .md / .markdown 的提示词生效；角色卡不在这里同步。
         """
+        if getattr(persistent, "prompt_sync_locked", False):
+            return
         source = (persistent.prompt_source or "").strip()
         if os.path.splitext(source)[1].lower() not in MARKDOWN_EXTENSIONS:
             return
@@ -522,7 +538,8 @@ init python:
             return
         persistent.system_prompt = text
         persistent.prompt_source = filename
-        reset_character_identity()
+        persistent.prompt_sync_locked = False
+        reset_character_identity_for_draft()
         renpy.notify("已选用提示词 %s（%d 字）" % (filename, len(text)))
         renpy.restart_interaction()
 
@@ -563,7 +580,8 @@ init python:
 
         persistent.system_prompt = text
         persistent.prompt_source = saved_name
-        reset_character_identity()
+        persistent.prompt_sync_locked = False
+        reset_character_identity_for_draft()
         renpy.notify("已导入 %s（%d 字，已存入提示词库）" % (saved_name, len(text)))
         renpy.restart_interaction()
 
@@ -574,6 +592,7 @@ init python:
         """
         persistent.system_prompt = ""
         persistent.prompt_source = ""
-        reset_character_identity()
+        persistent.prompt_sync_locked = False
+        reset_character_identity_for_draft()
         renpy.notify("提示词已清空")
         renpy.restart_interaction()

@@ -221,9 +221,25 @@ init python:
             }
         return out
 
+    def _group_editor_selected_count(flags):
+        if not isinstance(flags, builtins.dict):
+            return 0
+        return sum(
+            1 for state in flags.values()
+            if isinstance(state, builtins.dict) and state.get("selected")
+        )
+
     def group_editor_toggle_member(flags, key):
-        if isinstance(flags, builtins.dict) and isinstance(flags.get(key), builtins.dict):
-            flags[key]["selected"] = not bool(flags[key].get("selected"))
+        if not (isinstance(flags, builtins.dict) and isinstance(flags.get(key), builtins.dict)):
+            return
+        if flags[key].get("selected"):
+            flags[key]["selected"] = False
+        else:
+            if _group_editor_selected_count(flags) >= GROUP_MAX_MEMBERS:
+                renpy.notify("群聊最多 %d 位成员，请先取消一位已选角色。" % GROUP_MAX_MEMBERS)
+                renpy.restart_interaction()
+                return
+            flags[key]["selected"] = True
         renpy.restart_interaction()
 
     def group_editor_toggle_mute(flags, key):
@@ -247,22 +263,28 @@ init python:
         cards = {}
         for card in get_character_cards():
             cards[card["filename"]] = card
-        members = []
+        selected_keys = []
         if isinstance(flags, builtins.dict):
-            for fn, st in flags.items():
-                if not isinstance(st, builtins.dict) or not st.get("selected"):
-                    continue
-                card = cards.get(fn)
-                if not card:
-                    continue
-                members.append({
-                    "card": fn,
-                    "name": card["name"],
-                    "muted": bool(st.get("muted", False)),
-                    "talkativeness": _group_clamp_talk(st.get("talk", 50)),
-                })
-                if len(members) >= GROUP_MAX_MEMBERS:
-                    break
+            selected_keys = [
+                fn for fn, st in flags.items()
+                if isinstance(st, builtins.dict) and st.get("selected")
+            ]
+        if len(selected_keys) > GROUP_MAX_MEMBERS:
+            ## 不静默截断用户的勾选：先拒绝保存并提示，让玩家自己取消多余成员。
+            renpy.notify("群聊最多 %d 位成员，请先取消部分已选角色后再保存。" % GROUP_MAX_MEMBERS)
+            return
+        members = []
+        for fn in selected_keys:
+            st = flags[fn]
+            card = cards.get(fn)
+            if not card:
+                continue
+            members.append({
+                "card": fn,
+                "name": card["name"],
+                "muted": bool(st.get("muted", False)),
+                "talkativeness": _group_clamp_talk(st.get("talk", 50)),
+            })
         if not members:
             renpy.notify("请至少勾选一位成员角色")
             return
@@ -414,7 +436,7 @@ init python:
             renpy.notify("群聊里还没有成员角色，请先编辑群聊并勾选角色卡")
             return
         try:
-            if getattr(store, "messages", None):
+            if (persistent.current_session_id or "") and getattr(store, "messages", None):
                 save_current_session()
         except Exception:
             pass
@@ -845,6 +867,7 @@ screen group_editor(group_id=""):
     default g_members = build_group_editor_members(_read_group(group_id) if group_id else None)
     default g_name_value = ScreenVariableInputValue("g_name")
     default g_desc_value = ScreenVariableInputValue("g_desc")
+    $ g_selected_count = _group_editor_selected_count(g_members)
 
     frame:
         xalign 0.5
@@ -927,7 +950,11 @@ screen group_editor(group_id=""):
                         text_hover_color "#ffffff"
                         action SetScreenVariable("g_mode", _mk)
 
-            text "成员（勾选参与群聊的角色卡；可设置静音与健谈度，最多 12 位）" color "#bdbdbd" size 18
+            fixed:
+                xfill True
+                ysize 28
+                text ("成员（勾选参与群聊的角色卡；可设置静音与健谈度，最多 %d 位）" % GROUP_MAX_MEMBERS) color "#bdbdbd" size 18 yalign 0.5
+                text "已选 %d / %d" % (g_selected_count, GROUP_MAX_MEMBERS) color ("#8fd694" if g_selected_count < GROUP_MAX_MEMBERS else "#e0b252") size 18 bold True xalign 1.0 yalign 0.5
             frame:
                 background "#2a2a2a"
                 xfill True
@@ -966,6 +993,7 @@ screen group_editor(group_id=""):
                                             text_size 16
                                             text_color ("#4caf50" if _st.get("selected") else "#bdbdbd")
                                             text_hover_color "#ffffff"
+                                            sensitive ((not _st.get("selected") and g_selected_count < GROUP_MAX_MEMBERS) or _st.get("selected"))
                                             action Function(group_editor_toggle_member, g_members, _fn)
 
                                         fixed:

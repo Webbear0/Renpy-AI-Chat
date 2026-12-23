@@ -24,6 +24,7 @@
 init python:
     import builtins
     import copy
+    import hashlib
     import json
     import os
     import re
@@ -191,6 +192,36 @@ init python:
         cards.sort(key=lambda c: c["name"].lower())
         return cards
 
+    def character_card_content_signature(card):
+        """按规范化后的卡片内容生成稳定指纹（不包含文件名与头像文件）。
+
+        同一张卡从 JSON 或 PNG 导入、文件名叫什么，都不影响指纹；dict 键顺序
+        与标签顺序不计入内容差异。
+        """
+        if not isinstance(card, builtins.dict):
+            return ""
+        data = {k: v for k, v in card.items() if k != "filename"}
+        ## 标签是无序集合；仅顺序不同不应被当成另一张卡。
+        if isinstance(data.get("tags"), builtins.list):
+            data["tags"] = sorted(str(tag) for tag in data["tags"])
+        try:
+            canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()
+        except Exception:
+            return ""
+
+    def find_duplicate_character_card(card, exclude_filename=""):
+        """返回内容相同的已有角色卡；exclude_filename 用于编辑时排除自身。"""
+        signature = character_card_content_signature(card)
+        if not signature:
+            return None
+        for existing in get_character_cards():
+            if exclude_filename and existing.get("filename") == exclude_filename:
+                continue
+            if character_card_content_signature(existing) == signature:
+                return existing
+        return None
+
     # ------------------------------------------------------------------------
     # 头像显示（PNG 角色卡图片 / 导入的 PNG）
     # ------------------------------------------------------------------------
@@ -249,6 +280,7 @@ init python:
             return
         persistent.system_prompt = card["description"]
         persistent.prompt_source = "角色卡：" + card["name"]
+        persistent.prompt_sync_locked = False
         persistent.character_name = card["name"]
         persistent.character_first_message = card["first_message"]
         persistent.character_card_file = card["filename"]
@@ -287,6 +319,21 @@ init python:
             card = normalize_character_card(raw)
         except Exception as e:
             renpy.notify("保存失败：" + str(e))
+            return
+
+        exclude_name = sanitize_filename(filename, "card.json") if filename else ""
+        duplicate = find_duplicate_character_card(card, exclude_filename=exclude_name)
+        if duplicate and filename:
+            ## 允许继续保存“本来就已经重复”的旧数据（内容未变）；把一张卡改成
+            ## 与另一张完全相同，或新建重复卡，都不能再增加重复。
+            try:
+                old_sig = character_card_content_signature(load_character_card(filename))
+            except Exception:
+                old_sig = ""
+            if old_sig and old_sig == character_card_content_signature(card):
+                duplicate = None
+        if duplicate:
+            renpy.notify("已存在相同内容的角色卡《%s》，未重复保存" % duplicate.get("name", "未命名"))
             return
 
         dirpath = get_character_cards_dir()
@@ -406,6 +453,14 @@ init python:
             renpy.notify("导入角色卡失败：" + str(e))
             return
 
+        duplicate = find_duplicate_character_card(card)
+        if duplicate:
+            renpy.notify(
+                "角色卡库已有相同内容：《%s》（%s），已跳过重复导入。"
+                % (duplicate.get("name", "未命名"), duplicate.get("filename", ""))
+            )
+            return
+
         filename = _unique_card_filename(card["name"])
         target = os.path.join(get_character_cards_dir(), filename)
         try:
@@ -444,6 +499,9 @@ init python:
             png_bytes = png_embed_card_bytes(base_png, character_card_to_v2_dict(card), "chara")
         except Exception as e:
             renpy.notify("生成 PNG 角色卡失败：" + str(e))
+            return
+        if len(png_bytes) > CARD_PNG_MAX_BYTES:
+            renpy.notify("导出的 PNG 角色卡超过 4 MB 上限，请更换较小头像后重试")
             return
 
         base_name = sanitize_filename(card.get("name") or "card", "card")

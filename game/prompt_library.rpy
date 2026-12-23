@@ -114,10 +114,11 @@ screen prompt_library():
                     xsize 450
                     spacing 8
 
-                    hbox:
+                    fixed:
                         xfill True
-                        text "预设" color "#bdbdbd" size 20 bold True
-                        text "参数预设" color "#888888" size 15 yalign 0.5
+                        ysize 40
+                        text "预设" color "#bdbdbd" size 20 bold True xalign 0.0 yalign 0.5
+                        text "参数预设" color "#888888" size 15 xalign 1.0 yalign 0.5
 
                     frame:
                         background "#2a2a2a"
@@ -148,16 +149,23 @@ screen prompt_library():
                                         ypadding 0
                                         key_events True
                                         action new_preset_value.Enable()
-                                        input:
-                                            value new_preset_value
-                                            xsize 212
-                                            color "#ffffff"
-                                            size 16
-                                            copypaste True
+                                        fixed:
+                                            xfill True
+                                            yfill True
+                                            if new_preset_name == "":
+                                                text "输入预设名称…" color "#6f6f6f" size 16 yalign 0.5 substitute False
+                                            input:
+                                                value new_preset_value
+                                                xsize 212
+                                                color "#ffffff"
+                                                size 16
+                                                yalign 0.5
+                                                copypaste True
                                 textbutton "保存当前参数":
                                     text_size 17
                                     text_color "#bdbdbd"
                                     text_hover_color "#ffffff"
+                                    yalign 0.5
                                     action Function(save_parameter_preset, new_preset_name)
 
                             hbox:
@@ -174,7 +182,9 @@ screen prompt_library():
                                 draggable True
                                 scrollbars "vertical"
                                 xfill True
-                                ysize 326
+                                ## 上方参数摘要最多会占 3–4 行，必须给它和输入行留出
+                                ## 高度；原来的 326 会把滚动条挤出 480px 的右侧面板。
+                                ysize 282
 
                                 vbox:
                                     spacing 8
