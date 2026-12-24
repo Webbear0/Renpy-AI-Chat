@@ -198,10 +198,6 @@ init python:
     build.classify('**/#**', None)
     build.classify('**/thumbs.db', None)
 
-    ## 发布包中不包含已经不再使用的旧版精简字体（界面已改用 NotoSansSC-Regular.otf），
-    ## 避免把无用资源打进安装包。
-    build.classify('game/SourceHanSansLite.ttf', None)
-
     ## 若要封装文件，需将其列为“archive”。
 
     # build.classify('game/**.png', 'archive')

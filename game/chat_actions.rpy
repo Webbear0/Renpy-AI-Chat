@@ -82,6 +82,8 @@ init python:
             return
 
         is_group = bool(getattr(store, "is_group_chat", False))
+        if is_group:
+            group_cancel_auto_chain()
 
         # 1) 错误气泡先移除（错误不是可保留的回复，也不作为候选）。
         #    群聊时记下气泡上记录的预定发言者：重试必须仍由该成员发言，
@@ -186,6 +188,8 @@ init python:
         if chat_busy():
             renpy.notify("请稍候：AI 正在生成或整理记忆")
             return
+        if getattr(store, "is_group_chat", False):
+            group_cancel_auto_chain()
         msgs = _chat_messages()
         if not msgs or len(msgs) < 2 or msgs[-1].get("role") != "assistant":
             renpy.notify("只有最后一条 AI 回复可以切换候选")
@@ -221,6 +225,8 @@ init python:
 
         is_group = bool(getattr(store, "is_group_chat", False))
         if is_group:
+            group_cancel_auto_chain()
+        if is_group:
             last = msgs[-1]
             if is_error_assistant_msg(last):
                 # 错误气泡不是真实发言：沿用气泡上记录的预定发言者；
@@ -253,6 +259,8 @@ init python:
         if chat_busy():
             renpy.notify("请稍候：AI 正在生成或整理记忆")
             return
+        if getattr(store, "is_group_chat", False):
+            group_cancel_auto_chain()
         msgs = _chat_messages()
         if not msgs or len(msgs) <= 1:
             renpy.notify("没有可删除的消息")
@@ -288,6 +296,8 @@ init python:
         if chat_busy():
             renpy.notify("请稍候：AI 正在生成或整理记忆")
             return
+        if getattr(store, "is_group_chat", False):
+            group_cancel_auto_chain()
         text = (new_text or "").strip()
         if not text:
             renpy.notify("消息内容不能为空")
@@ -344,6 +354,8 @@ init python:
         if chat_busy():
             renpy.notify("请稍候：AI 正在生成或整理记忆")
             return
+        if getattr(store, "is_group_chat", False):
+            group_cancel_auto_chain()
         msgs = _chat_messages() or []
         try:
             index = int(index)

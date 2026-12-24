@@ -14,6 +14,7 @@
 default persistent.world_info_enabled = True
 default persistent.world_info_scan_depth = 4
 default persistent.world_info_budget = 1024
+default persistent.world_info_recursion_depth = 2
 
 
 init python:
@@ -104,6 +105,10 @@ init python:
             "order": _wi_int(item.get("order", 100), 0, 999, 100),
             "probability": _wi_int(item.get("probability", 100), 0, 100, 100),
             "scan_depth": _wi_int(item.get("scan_depth", 0), 0, 40, 0),
+            "group": str(item.get("group") or "").strip()[:80],
+            "character": str(item.get("character") or "").strip()[:120],
+            "prevent_recursion": _wi_bool(item.get("prevent_recursion", item.get("preventRecursion")), False),
+            "exclude_recursion": _wi_bool(item.get("exclude_recursion", item.get("excludeRecursion")), False),
             "content": content,
         }
 
@@ -124,6 +129,10 @@ init python:
             "order": e["order"],
             "probability": e["probability"],
             "scan_depth": e["scan_depth"],
+            "group": str(e.get("group") or ""),
+            "character": str(e.get("character") or ""),
+            "prevent_recursion": bool(e.get("prevent_recursion", False)),
+            "exclude_recursion": bool(e.get("exclude_recursion", False)),
             "content": e["content"],
         }
 
@@ -169,7 +178,7 @@ init python:
         _WORLD_INFO_CACHE["key"] = None
         _WORLD_INFO_CACHE["entries"] = []
 
-    def save_world_info_entry(comment, keys_text, secondary_text, logic, constant, order, probability, scan_depth, content, entry_id=""):
+    def save_world_info_entry(comment, keys_text, secondary_text, logic, constant, order, probability, scan_depth, content, entry_id="", group="", character="", prevent_recursion=False, exclude_recursion=False):
         """界面动作：新建或更新一条世界书条目。
         必须始终返回 None：Ren'Py 的 Function 动作返回非 None 会提前结束 call screen，
         之前返回条目 id 会被 chat_loop 当成玩家输入发给模型。"""
@@ -206,6 +215,10 @@ init python:
             "order": _wi_int(order, 0, 999, 100),
             "probability": _wi_int(probability, 0, 100, 100),
             "scan_depth": _wi_int(scan_depth, 0, 40, 0),
+            "group": str(group or "").strip()[:80],
+            "character": str(character or "").strip()[:120],
+            "prevent_recursion": bool(prevent_recursion),
+            "exclude_recursion": bool(exclude_recursion),
             "content": body,
         }
 
@@ -290,6 +303,8 @@ init python:
             step, lo, hi, default = 1, 1, 40, 4
         elif name == "budget":
             step, lo, hi, default = 256, 256, 8192, 1024
+        elif name == "recursion_depth":
+            step, lo, hi, default = 1, 0, 5, 2
         else:
             return
         current = _wi_int(getattr(persistent, "world_info_" + name, default), lo, hi, default)
@@ -300,6 +315,7 @@ init python:
         persistent.world_info_enabled = True
         persistent.world_info_scan_depth = 4
         persistent.world_info_budget = 1024
+        persistent.world_info_recursion_depth = 2
         renpy.notify("世界书设置已恢复默认")
         renpy.restart_interaction()
 
@@ -351,6 +367,10 @@ init python:
         """
         pattern = str(pattern or "")
         if not pattern or len(pattern) > 512:
+            return False
+        ## 大量相邻量词（如 a*a*a*...b、a?a?a?...）可避开分组黑名单造成
+        ## 指数回溯；常见世界书正则只需少量量词，这里设置保守上限。
+        if len(re.findall(r"[*+?]|\{\d+(?:,\d*)?\}", pattern)) > 3:
             return False
         if re.search(r"\\[1-9]|\(\?(?:[=!]|<[=!])", pattern):
             return False
@@ -421,9 +441,18 @@ init python:
         except Exception:
             return text
 
-    def world_info_status(messages, char_name=None):
-        # 计算一次世界书触发结果，供请求组装与界面展示使用。
-        # char_name：群聊时传入当前发言者名字，用于展开条目里的 {{char}} / {char}。
+    def _wi_character_allowed(entry, char_name, char_card):
+        """角色绑定：空字符串=所有角色；否则匹配角色名或角色卡文件名。"""
+        bound = str(entry.get("character") or "").strip().casefold()
+        if not bound:
+            return True
+        for candidate in (char_card, char_name):
+            if str(candidate or "").strip().casefold() == bound:
+                return True
+        return False
+
+    def world_info_status(messages, char_name=None, char_card=None):
+        """计算一次世界书触发结果（含角色绑定、递归触发和互斥分组）。"""
         enabled = bool(getattr(persistent, "world_info_enabled", True))
         result = {
             "enabled": enabled,
@@ -432,12 +461,52 @@ init python:
             "triggered": 0,
             "injected": 0,
             "skipped": 0,
+            "recursion_triggered": 0,
+            "group_skipped": 0,
             "text": "",
         }
         if not enabled:
             return result
 
-        entries = [e for e in get_world_info_entries() if e.get("enabled", True)]
+        if char_card is None:
+            char_card = ""
+            if getattr(store, "is_group_chat", False):
+                ## 群聊的统计/世界书面板没有显式传入发言者时，跟随正在生成或
+                ## 最近一条有效助手发言的成员，而不是误用单聊持久化的角色卡。
+                sp = getattr(store, "generating_speaker", None)
+                if isinstance(sp, builtins.dict):
+                    if not char_name:
+                        char_name = sp.get("name") or ""
+                    char_card = sp.get("card") or ""
+                if not char_name or not char_card:
+                    for hist in reversed(messages or []):
+                        if not isinstance(hist, builtins.dict) or hist.get("role") != "assistant":
+                            continue
+                        if hist.get("_auto") or is_error_assistant_msg(hist):
+                            continue
+                        if hist.get("speaker") or hist.get("speaker_card"):
+                            if not char_name:
+                                char_name = hist.get("speaker") or ""
+                            if not char_card:
+                                char_card = hist.get("speaker_card") or ""
+                            break
+            else:
+                char_card = getattr(persistent, "character_card_file", "") or ""
+        if not char_name:
+            if getattr(store, "is_group_chat", False):
+                sp = getattr(store, "generating_speaker", None)
+                if isinstance(sp, builtins.dict):
+                    char_name = sp.get("name") or ""
+                    if not char_card:
+                        char_card = sp.get("card") or ""
+            if not char_name:
+                char_name = persistent.character_name or "AI"
+        wi_char = (char_name or "").strip() or (persistent.character_name or "AI")
+
+        entries = [
+            e for e in get_world_info_entries()
+            if e.get("enabled", True) and _wi_character_allowed(e, wi_char, char_card)
+        ]
         if not entries:
             return result
 
@@ -446,7 +515,7 @@ init python:
         seed = _wi_last_user_text(messages)
         budget = _wi_int(getattr(persistent, "world_info_budget", 1024), 256, 8192, 1024)
         wi_player = getattr(store, "player_name", "") or "冒险者"
-        wi_char = (char_name or "").strip() or (persistent.character_name or "AI")
+        max_recursion = _wi_int(getattr(persistent, "world_info_recursion_depth", 2), 0, 5, 2)
 
         window_cache = {}
 
@@ -459,16 +528,77 @@ init python:
             return window_cache[depth]
 
         triggered = []
-        for entry in entries:
-            depth = _wi_int(entry.get("scan_depth", 0), 0, 40, 0) or global_depth
-            folded_win, raw_win = _text_window(depth)
-            if not _wi_entry_matches_text(entry, folded_win, raw_win):
-                continue
-            if not _wi_probability_pass(entry, seed):
-                continue
-            triggered.append(entry)
+        seen = set()
+        used_groups = set()
+        recursion_texts = []
+        recursion_hits = 0
+
+        # 第 0 轮扫描最近消息；之后每一轮只把前几轮已触发条目的正文当作
+        # 新的匹配文本，最多走到全局递归深度。内容含 prevent_recursion 的
+        # 条目不进入递归池；exclude_recursion 的条目只允许直接匹配触发。
+        for pass_index in range(max_recursion + 1):
+            recursion_raw = "\n".join(recursion_texts)
+            recursion_folded = recursion_raw.casefold()
+            new_hits = []
+            for entry in entries:
+                eid = str(entry.get("id") or "")
+                if eid in seen:
+                    continue
+                if pass_index == 0:
+                    depth = _wi_int(entry.get("scan_depth", 0), 0, 40, 0) or global_depth
+                    folded_win, raw_win = _text_window(depth)
+                    matched = _wi_entry_matches_text(entry, folded_win, raw_win)
+                else:
+                    if entry.get("exclude_recursion") or not recursion_raw:
+                        continue
+                    matched = _wi_entry_matches_text(entry, recursion_folded, recursion_raw)
+                if not matched:
+                    continue
+                if not _wi_probability_pass(entry, seed):
+                    continue
+                new_hits.append(entry)
+            if not new_hits:
+                break
+            ## 同组在本轮只允许 order 最高的条目生效；落选条目的正文
+            ## 不进入递归池，否则它会在没有注入上下文的情况下影响后续触发。
+            new_hits.sort(key=lambda e: (-int(e.get("order", 100)), str(e.get("id", ""))))
+            pass_winners = []
+            for entry in new_hits:
+                grp = str(entry.get("group") or "").strip().casefold()
+                if grp:
+                    if grp in used_groups:
+                        result["group_skipped"] += 1
+                        continue
+                    used_groups.add(grp)
+                pass_winners.append(entry)
+            for entry in pass_winners:
+                eid = str(entry.get("id") or "")
+                seen.add(eid)
+                triggered.append(entry)
+                if pass_index > 0:
+                    recursion_hits += 1
+            ## 预算会被跳过的条目也不能把自己的正文带入递归池；按最终注入的
+            ## same order/budget 口径先做一次预检。
+            affordable_ids = set()
+            try:
+                probe_used = estimate_tokens("【世界书】")
+                for probe in sorted(triggered, key=lambda e: (-int(e.get("order", 100)), str(e.get("id", "")))):
+                    probe_block = _wi_format_entry(probe, wi_player, wi_char, messages=messages)
+                    probe_cost = estimate_tokens(probe_block) + 1
+                    if probe_used + probe_cost <= budget:
+                        probe_used += probe_cost
+                        affordable_ids.add(str(probe.get("id") or ""))
+            except Exception:
+                affordable_ids = set(str(e.get("id") or "") for e in triggered)
+            for entry in pass_winners:
+                eid = str(entry.get("id") or "")
+                if eid in affordable_ids and not entry.get("prevent_recursion"):
+                    body = str(entry.get("content") or "").strip()
+                    if body:
+                        recursion_texts.append(body)
 
         triggered.sort(key=lambda e: (-int(e.get("order", 100)), str(e.get("id", ""))))
+        result["recursion_triggered"] = recursion_hits
         result["triggered_entries"] = triggered
         result["triggered"] = len(triggered)
         if not triggered:
@@ -496,9 +626,9 @@ init python:
             result["text"] = header + "\n" + "\n\n".join(parts)
         return result
 
-    def build_world_info_block(messages, char_name=None):
+    def build_world_info_block(messages, char_name=None, char_card=None):
         try:
-            return world_info_status(messages, char_name).get("text") or ""
+            return world_info_status(messages, char_name, char_card).get("text") or ""
         except Exception:
             return ""
 
@@ -517,6 +647,7 @@ init python:
         return json.loads(text)
 
     def _wi_st_import_entry(raw):
+        extensions = raw.get("extensions") if isinstance(raw.get("extensions"), builtins.dict) else {}
         keys = raw.get("key")
         if not isinstance(keys, builtins.list):
             keys = raw.get("keys") or keys or []
@@ -528,10 +659,13 @@ init python:
         if not _wi_bool(raw.get("selective"), True):
             secondary = []
         logic_map = {0: "any", 1: "not_all", 2: "none", 3: "all"}
-        if raw.get("selectiveLogic") is not None:
+        selective_logic = raw.get("selectiveLogic")
+        if selective_logic is None:
+            selective_logic = extensions.get("selectiveLogic")
+        if selective_logic is not None:
             # SillyTavern / Character Card 格式：selectiveLogic 用整数编码
             try:
-                logic = logic_map.get(int(raw.get("selectiveLogic")), "any")
+                logic = logic_map.get(int(selective_logic), "any")
             except Exception:
                 logic = "any"
         else:
@@ -543,8 +677,7 @@ init python:
             enabled = not _wi_bool(raw.get("disable"), False)
         else:
             enabled = _wi_bool(enabled, True)
-        scan_depth = raw.get("scanDepth", raw.get("scan_depth", 0)) or 0
-        extensions = raw.get("extensions") if isinstance(raw.get("extensions"), builtins.dict) else {}
+        scan_depth = raw.get("scanDepth", raw.get("scan_depth", extensions.get("scan_depth", 0))) or 0
         case_value = raw.get("case_sensitive", raw.get("caseSensitive", extensions.get("case_sensitive")))
         case_sensitive = _wi_bool(case_value, False)
         use_regex = _wi_bool(raw.get("use_regex"), False)
@@ -574,6 +707,22 @@ init python:
             use_regex = True
             ## 内联 flag 已固定每个正则的 i/m/s；避免外层 IGNORECASE 破坏 /x/ 语义。
             case_sensitive = True
+        ## SillyTavern 的 character_book 把很多世界书参数放在 extensions 里；
+        ## 本项目自有 JSON 仍优先使用顶层字段。
+        probability_raw = raw.get("probability")
+        if probability_raw is None:
+            probability_raw = extensions.get("probability")
+        try:
+            probability_value = float(probability_raw) if probability_raw is not None else 100.0
+        except Exception:
+            probability_value = 100.0
+        probability_from_ext = raw.get("probability") is None and extensions.get("probability") is not None
+        if 0.0 <= probability_value <= 1.0 and (probability_from_ext or "useProbability" in raw or "useProbability" in extensions):
+            probability_value *= 100.0
+        probability = _wi_int(probability_value, 0, 100, 100)
+        use_probability = raw.get("useProbability", extensions.get("useProbability"))
+        if use_probability is not None and not _wi_bool(use_probability, True):
+            probability = 100
         return {
             "comment": raw.get("comment") or raw.get("name") or "",
             "keys": keys,
@@ -584,12 +733,16 @@ init python:
             "use_regex": use_regex,
             "case_sensitive": case_sensitive,
             "order": _wi_int(raw.get("order", raw.get("insertion_order", 100)), 0, 999, 100),
-            "probability": _wi_int(raw.get("probability", 100), 0, 100, 100),
+            "probability": probability,
             "scan_depth": _wi_int(scan_depth, 0, 40, 0),
+            "group": str(raw.get("group", extensions.get("group")) or "").strip(),
+            "character": str(raw.get("character") or extensions.get("character") or "").strip(),
+            "prevent_recursion": _wi_bool(raw.get("prevent_recursion", raw.get("preventRecursion", extensions.get("prevent_recursion"))), False),
+            "exclude_recursion": _wi_bool(raw.get("exclude_recursion", raw.get("excludeRecursion", extensions.get("exclude_recursion"))), False),
             "content": raw.get("content") or "",
         }
 
-    def import_world_info_data(data):
+    def import_world_info_data(data, character=""):
         # 支持通用列表与 SillyTavern World Info / character_book，返回 (新增数, 跳过数)
         if isinstance(data, builtins.dict) and "entries" not in data and isinstance(data.get("character_book"), builtins.dict):
             data = data["character_book"]
@@ -614,7 +767,10 @@ init python:
                 int(e.get("order") if e.get("order") is not None else 100),
                 int(e.get("probability", 100) if e.get("probability") is not None else 100),
                 int(e.get("scan_depth", 0) or 0), bool(e.get("use_regex", False)),
-                bool(e.get("case_sensitive", False)), (e.get("content") or "").strip(),
+                bool(e.get("case_sensitive", False)), str(e.get("group") or "").strip().casefold(),
+                str(e.get("character") or "").strip().casefold(),
+                bool(e.get("prevent_recursion", False)), bool(e.get("exclude_recursion", False)),
+                (e.get("content") or "").strip(),
             )
 
         for e in entries:
@@ -630,6 +786,8 @@ init python:
                 skipped += 1
                 continue
             fields = _wi_st_import_entry(raw)
+            if not str(fields.get("character") or "").strip() and character:
+                fields["character"] = str(character).strip()
             entry = _wi_normalize_entry(fields)
             if not entry:
                 skipped += 1
@@ -688,6 +846,32 @@ init python:
         if not isinstance(entry, builtins.dict):
             return ""
         return ("\n" if regex else ", ").join(str(x) for x in (entry.get(key) or []))
+
+    def world_info_character_label(value):
+        value = str(value or "").strip()
+        if not value:
+            return "所有角色"
+        try:
+            for card in get_character_cards():
+                if value in (card.get("filename"), card.get("name")):
+                    return card.get("name") or value
+        except Exception:
+            pass
+        return value + "（自定义）"
+
+    def world_info_next_character(value):
+        cards = get_character_cards()
+        options = [""] + [c["filename"] for c in cards]
+        value = str(value or "").strip()
+        if not value:
+            return options[1] if len(options) > 1 else ""
+        for i, card in enumerate(cards):
+            if value in (card.get("filename"), card.get("name")):
+                return options[(i + 2) % len(options)]
+        ## 自定义/已删除卡片的绑定不要在一次点击后悄悄清空；保留为可选项循环。
+        if value not in options:
+            options.append(value)
+        return options[(options.index(value) + 1) % len(options)]
 
 
 
@@ -793,6 +977,24 @@ screen world_info_manager():
                     text_color "#bdbdbd"
                     text_hover_color "#ffffff"
                     action Function(reset_world_info_settings)
+
+            hbox:
+                spacing 12
+                xfill True
+                yalign 0.5
+                text "递归深度" color "#b5b5b5" size 16 yalign 0.5
+                textbutton "-":
+                    text_size 20
+                    text_color "#bdbdbd"
+                    text_hover_color "#ffffff"
+                    action Function(adjust_world_info_setting, "recursion_depth", -1)
+                text (str(persistent.world_info_recursion_depth)) color "#ffffff" size 18 xminimum 28 text_align 0.5 yalign 0.5
+                textbutton "+":
+                    text_size 20
+                    text_color "#bdbdbd"
+                    text_hover_color "#ffffff"
+                    action Function(adjust_world_info_setting, "recursion_depth", 1)
+                text "层（0 = 关闭递归；已触发条目的正文可在后续层继续匹配其他条目）" color "#b5b5b5" size 15 yalign 0.5
 
             hbox:
                 spacing 12
@@ -918,7 +1120,15 @@ screen world_info_manager():
                                             else:
                                                 $ wi_scan_text = "全局"
                                             $ wi_meta = "顺序 %d / 概率 %d%% / 扫描 %s" % (entry["order"], entry["probability"], wi_scan_text)
-                                            text wi_meta color "#8a8a8a" size 13
+                                            if entry.get("group"):
+                                                $ wi_meta += " / 分组 " + str(entry.get("group"))
+                                            if entry.get("character"):
+                                                $ wi_meta += " / 角色 " + world_info_character_label(entry.get("character"))
+                                            if entry.get("prevent_recursion"):
+                                                $ wi_meta += " / 不继续递归"
+                                            if entry.get("exclude_recursion"):
+                                                $ wi_meta += " / 不被递归触发"
+                                            text escape_ui_text(wi_meta) color "#8a8a8a" size 13 substitute False
 
             fixed:
                 xfill True
@@ -968,10 +1178,15 @@ screen world_info_editor(entry=None):
     default wi_order = wi_edit_value(entry, "order", 100)
     default wi_probability = wi_edit_value(entry, "probability", 100)
     default wi_scan = wi_edit_value(entry, "scan_depth", 0)
+    default wi_group = (entry or {}).get("group", "")
+    default wi_character = (entry or {}).get("character", "")
+    default wi_prevent_recursion = bool((entry or {}).get("prevent_recursion", False))
+    default wi_exclude_recursion = bool((entry or {}).get("exclude_recursion", False))
     default wi_content = (entry or {}).get("content", "")
     default wi_comment_value = ScreenVariableInputValue("wi_comment")
     default wi_keys_value = ScreenVariableInputValue("wi_keys")
     default wi_secondary_value = ScreenVariableInputValue("wi_secondary")
+    default wi_group_value = ScreenVariableInputValue("wi_group")
     default wi_content_value = ScreenVariableInputValue("wi_content")
     $ wi_entry_id = (entry or {}).get("id", "")
 
@@ -1039,6 +1254,64 @@ screen world_info_editor(entry=None):
                             text_color "#888888"
                             text_hover_color "#ffffff"
                             action ToggleScreenVariable("wi_constant")
+
+            hbox:
+                spacing 12
+                xfill True
+                yalign 0.5
+
+                vbox:
+                    xsize 270
+                    spacing 3
+                    text "互斥分组（可选，同组每轮只注入 order 最高的一条）" color "#bdbdbd" size 15
+                    frame:
+                        background "#2a2a2a"
+                        xsize 270
+                        ysize 36
+                        xpadding 8
+                        ypadding 4
+                        button:
+                            style "st_input_focus_button"
+                            xfill True
+                            ysize 28
+                            xpadding 4
+                            ypadding 2
+                            key_events True
+                            action wi_group_value.Enable()
+                            input:
+                                value wi_group_value
+                                xsize 250
+                                color "#ffffff"
+                                size 17
+                                copypaste True
+                                yalign 0.5
+
+                vbox:
+                    xsize 330
+                    spacing 3
+                    text "角色绑定（留空 = 所有角色）" color "#bdbdbd" size 15
+                    textbutton escape_ui_text("当前：" + world_info_character_label(wi_character) + "（点击切换）") substitute False:
+                        text_size 16
+                        text_color ("#8fd694" if wi_character else "#bdbdbd")
+                        text_hover_color "#ffffff"
+                        action SetScreenVariable("wi_character", world_info_next_character(wi_character))
+
+                vbox:
+                    spacing 3
+                    yalign 0.5
+                    text "递归选项" color "#bdbdbd" size 15
+                    hbox:
+                        spacing 14
+                        textbutton ("可被递归触发：" + ("是" if not wi_exclude_recursion else "否")):
+                            text_size 15
+                            text_color ("#8fd694" if not wi_exclude_recursion else "#888888")
+                            text_hover_color "#ffffff"
+                            action ToggleScreenVariable("wi_exclude_recursion")
+                        textbutton ("其正文继续触发：" + ("否" if wi_prevent_recursion else "是")):
+                            text_size 15
+                            text_color ("#888888" if wi_prevent_recursion else "#8fd694")
+                            text_hover_color "#ffffff"
+                            action ToggleScreenVariable("wi_prevent_recursion")
 
             vbox:
                 spacing 3
@@ -1216,7 +1489,7 @@ screen world_info_editor(entry=None):
                     text_size 23
                     text_color "#ffffff"
                     text_hover_color "#4caf50"
-                    action Function(save_world_info_entry, wi_comment, wi_keys, wi_secondary, wi_logic, wi_constant, wi_order, wi_probability, wi_scan, wi_content, wi_entry_id)
+                    action Function(save_world_info_entry, wi_comment, wi_keys, wi_secondary, wi_logic, wi_constant, wi_order, wi_probability, wi_scan, wi_content, wi_entry_id, wi_group, wi_character, wi_prevent_recursion, wi_exclude_recursion)
 
                 textbutton "取消":
                     text_size 23

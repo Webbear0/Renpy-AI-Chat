@@ -21,6 +21,10 @@ default group_mode = "round_robin"
 default group_members = []
 default group_turn_index = 0
 default generating_speaker = None
+default group_auto_reply = False
+default group_auto_limit = 3
+default group_auto_remaining = 0
+default group_auto_pending = False
 
 
 init python:
@@ -35,11 +39,15 @@ init python:
     GROUP_MAX_DESC_CHARS = 8000
     GROUP_TALK_MIN = 10
     GROUP_TALK_MAX = 100
-    GROUP_MODES = {"round_robin": "轮询", "random": "随机（按健谈度）", "manual": "手动指定"}
-    GROUP_MODES_SHORT = {"round_robin": "轮询", "random": "随机", "manual": "手动"}
+    GROUP_MODES = {"round_robin": "轮询", "random": "随机（按健谈度）", "natural": "自然顺序（点名优先）", "manual": "手动指定"}
+    GROUP_MODES_SHORT = {"round_robin": "轮询", "random": "随机", "natural": "自然顺序", "manual": "手动"}
+    GROUP_AUTO_LIMIT_MIN = 2
+    GROUP_AUTO_LIMIT_MAX = 6
+    GROUP_AUTO_LIMIT_DEFAULT = 3
     GROUP_CUE_PREFIX = "（现在是「"
     GROUP_NEXT_CUE_TEMPLATE = (
-        "（现在是「%s」的回合：请以「%s」的身份直接输出其发言内容，自然接续上文；"
+        "（现在是「%s」的回合：请只以「%s」自己的第一人称输出发言正文，"
+        "不要沿用上一位或其他成员的口吻、身份、外貌、随身物品或经历。"
         "不要加「名字：」前缀，不要替其他角色或玩家发言，也不要重复上一条内容。）"
     )
 
@@ -61,6 +69,13 @@ init python:
             v = 50
         return max(GROUP_TALK_MIN, min(GROUP_TALK_MAX, v))
 
+    def _group_clamp_auto_limit(value):
+        try:
+            v = int(round(float(value)))
+        except Exception:
+            v = GROUP_AUTO_LIMIT_DEFAULT
+        return max(GROUP_AUTO_LIMIT_MIN, min(GROUP_AUTO_LIMIT_MAX, v))
+
     def _group_normalize_member(item):
         if not isinstance(item, builtins.dict):
             return None
@@ -74,6 +89,8 @@ init python:
             "card": card,
             "name": name or card,
             "description": desc,
+            "first_message": str(item.get("first_message") or "")[:CARD_MAX_FIRST_MESSAGE_CHARS],
+            "post_history_instructions": str(item.get("post_history_instructions") or "")[:CARD_MAX_EXTRA_CHARS],
             "muted": bool(item.get("muted", False)),
             "talkativeness": _group_clamp_talk(item.get("talkativeness", 50)),
         }
@@ -109,6 +126,8 @@ init python:
         return {
             "id": gid, "name": name, "description": desc, "mode": mode,
             "members": members,
+            "auto_reply": _wi_bool(data.get("auto_reply"), False),
+            "auto_reply_limit": _group_clamp_auto_limit(data.get("auto_reply_limit", GROUP_AUTO_LIMIT_DEFAULT)),
             "created": str(data.get("created") or ""),
             "updated": str(data.get("updated") or ""),
         }
@@ -181,18 +200,29 @@ init python:
             card_fn = str(m.get("card") or "")
             name = str(m.get("name") or "").strip()
             desc = ""
+            first_message = ""
+            post_history = ""
             if card_fn:
                 try:
                     card = load_character_card(card_fn)
                     desc = card.get("description") or ""
+                    first_message = card.get("first_message") or ""
+                    post_history = card.get("post_history_instructions") or ""
                     if card.get("name"):
                         name = card["name"]
                 except Exception:
                     desc = ""
+                    first_message = ""
+            if not first_message:
+                first_message = str(m.get("first_message") or "")
+            if not post_history:
+                post_history = str(m.get("post_history_instructions") or "")
             out.append({
                 "card": card_fn,
                 "name": name or "未命名",
                 "description": desc,
+                "first_message": first_message[:CARD_MAX_FIRST_MESSAGE_CHARS],
+                "post_history_instructions": post_history[:CARD_MAX_EXTRA_CHARS],
                 "muted": bool(m.get("muted", False)),
                 "talkativeness": _group_clamp_talk(m.get("talkativeness", 50)),
             })
@@ -252,7 +282,7 @@ init python:
             flags[key]["talk"] = _group_clamp_talk(int(flags[key].get("talk", 50) or 50) + delta)
         renpy.restart_interaction()
 
-    def save_group_from_editor(group_id, name, desc, mode, flags):
+    def save_group_from_editor(group_id, name, desc, mode, flags, auto_reply=False, auto_limit=GROUP_AUTO_LIMIT_DEFAULT):
         clean_name = (name or "").strip()[:30]
         if not clean_name:
             renpy.notify("群聊名称不能为空")
@@ -296,6 +326,8 @@ init python:
             "description": clean_desc,
             "mode": mode,
             "members": members,
+            "auto_reply": bool(auto_reply) and mode != "manual",
+            "auto_reply_limit": _group_clamp_auto_limit(auto_limit),
             "created": (existing or {}).get("created") or _group_now(),
             "updated": _group_now(),
         }
@@ -325,6 +357,11 @@ init python:
         store.group_desc = group["description"]
         store.group_mode = group["mode"]
         store.group_members = build_group_session_members(group)
+        store.group_auto_reply = bool(group.get("auto_reply", False))
+        store.group_auto_limit = _group_clamp_auto_limit(group.get("auto_reply_limit", GROUP_AUTO_LIMIT_DEFAULT))
+        ## 群聊设置改变后取消上一轮尚未执行的自动连发；下一轮玩家发言会按新上限重新计算。
+        store.group_auto_remaining = 0
+        store.group_auto_pending = False
         ## 不再改写 persistent.system_prompt / character_name 等字段：
         ## 它们是单聊的提示词与角色卡身份，群聊场景只保存在 store.group_* 与会话 JSON 中。
         try:
@@ -359,8 +396,12 @@ init python:
                 out.append(m)
         return out
 
-    def pick_group_speaker(explicit=None):
-        """选择下一位发言者；manual 模式未指定时返回 None。"""
+    def pick_group_speaker(explicit=None, allow_mentions=True):
+        """选择下一位发言者；manual 模式未指定时返回 None。
+
+        natural 模式优先选择最近一条玩家消息里点名的成员；没有点名时，
+        与轮询一样选择上一位发言人之后的下一名未静音成员。
+        """
         members = group_active_members()
         if not members:
             return None
@@ -390,6 +431,25 @@ init python:
                 return random.choices(members, weights=weights, k=1)[0]
             except Exception:
                 return random.choice(members)
+        if mode == "natural" and allow_mentions:
+            input_text = ""
+            for hist in reversed(getattr(store, "messages", []) or []):
+                if not isinstance(hist, builtins.dict) or hist.get("role") != "user" or hist.get("_auto"):
+                    continue
+                input_text = hist.get("content") or ""
+                break
+            folded = input_text.casefold()
+            mentioned = []
+            for pos, member in enumerate(members):
+                nm = str(member.get("name") or "").strip()
+                if not nm:
+                    continue
+                at = folded.find(nm.casefold())
+                if at >= 0:
+                    mentioned.append((at, -len(nm), pos, member))
+            if mentioned:
+                mentioned.sort(key=lambda row: (row[0], row[1], row[2]))
+                return mentioned[0][3]
         last_name = ""
         last_card = ""
         for m in reversed(getattr(store, "messages", []) or []):
@@ -450,6 +510,10 @@ init python:
         store.group_desc = group["description"]
         store.group_mode = group["mode"]
         store.group_members = members
+        store.group_auto_reply = bool(group.get("auto_reply", False)) and group["mode"] != "manual"
+        store.group_auto_limit = _group_clamp_auto_limit(group.get("auto_reply_limit", GROUP_AUTO_LIMIT_DEFAULT))
+        store.group_auto_remaining = 0
+        store.group_auto_pending = False
         store.group_turn_index = 0
         store.generating_speaker = None
         ## 群聊不覆盖 persistent.system_prompt / character_name / 角色卡字段，
@@ -471,9 +535,66 @@ init python:
         renpy.notify("已进入群聊：%s（%d 位成员）" % (group["name"], len(members)))
         renpy.restart_interaction()
         if auto_start and group_active_members():
-            start_group_reply()
+            start_group_opening()
 
-    def start_group_reply(explicit=None):
+    def _group_auto_config():
+        enabled = (bool(getattr(store, "group_auto_reply", False))
+                   and (getattr(store, "group_mode", "") or "") != "manual")
+        limit = _group_clamp_auto_limit(getattr(store, "group_auto_limit", GROUP_AUTO_LIMIT_DEFAULT))
+        return enabled, limit
+
+    def group_prepare_user_turn():
+        """为一轮新的玩家触发重置自动连续发言预算（含第一位发言人）。"""
+        store.group_auto_pending = False
+        enabled, limit = _group_auto_config()
+        store.group_auto_remaining = max(0, limit - 1) if enabled else 0
+
+    def group_cancel_auto_chain():
+        """手动重新生成 / 继续 / 删除等操作不沿用上一轮的自动连续发言。"""
+        try:
+            store.group_auto_remaining = 0
+            store.group_auto_pending = False
+        except Exception:
+            pass
+
+    def group_auto_after_reply(success=True):
+        """后台回复线程结束时调用：只在成功全文回复后安排下一位自动发言。"""
+        if not getattr(store, "is_group_chat", False):
+            return
+        if not success:
+            store.group_auto_remaining = 0
+            store.group_auto_pending = False
+            return
+        enabled, _limit = _group_auto_config()
+        try:
+            remaining = int(getattr(store, "group_auto_remaining", 0) or 0)
+        except Exception:
+            remaining = 0
+        store.group_auto_pending = bool(enabled and remaining > 0)
+        if not store.group_auto_pending:
+            store.group_auto_remaining = 0
+
+    def group_auto_tick():
+        """由聊天界面的低速 timer 在主线程调用：自动链到下一名成员。"""
+        if not getattr(store, "is_group_chat", False):
+            return
+        if not getattr(store, "group_auto_pending", False) or chat_busy():
+            return
+        store.group_auto_pending = False
+        enabled, _limit = _group_auto_config()
+        try:
+            remaining = int(getattr(store, "group_auto_remaining", 0) or 0)
+        except Exception:
+            remaining = 0
+        if not enabled or remaining <= 0:
+            store.group_auto_remaining = 0
+            return
+        store.group_auto_remaining = remaining - 1
+        if not start_group_reply(auto_continue=True):
+            store.group_auto_remaining = 0
+        renpy.restart_interaction()
+
+    def start_group_reply(explicit=None, auto_continue=False):
         if chat_busy():
             renpy.notify("请稍候：AI 正在生成或整理记忆")
             return False
@@ -483,12 +604,16 @@ init python:
         if not members:
             renpy.notify("群聊中没有可发言的成员（全部静音或为空）")
             return False
-        speaker = pick_group_speaker(explicit)
+        if not auto_continue:
+            group_prepare_user_turn()
+        speaker = pick_group_speaker(explicit, allow_mentions=not auto_continue)
         if speaker is None:
             if not explicit and (getattr(store, "group_mode", "") or "") == "manual":
                 renpy.notify("手动模式：请点击上方成员名，指定下一位发言者")
             else:
                 renpy.notify("找不到可发言的成员")
+            store.group_auto_remaining = 0
+            store.group_auto_pending = False
             return False
         store.generating_speaker = {
             "name": speaker.get("name") or "成员",
@@ -528,6 +653,98 @@ init python:
                     return
         except Exception:
             pass
+
+    def _group_member_first_message(member):
+        """读取成员快照里的固定开场白；旧会话快照没有时回退到角色卡文件。"""
+        if not isinstance(member, builtins.dict):
+            return ""
+        text = str(member.get("first_message") or "").strip()
+        if not text and member.get("card"):
+            try:
+                text = (load_character_card(member["card"]).get("first_message") or "").strip()
+            except Exception:
+                text = ""
+        return text[:CARD_MAX_FIRST_MESSAGE_CHARS]
+
+    def _group_member_post_history(member, speaker_name, messages=None):
+        """当前发言成员的后置角色指令（角色卡字段生效，不泄露给其他成员）。"""
+        raw = ""
+        if isinstance(member, builtins.dict):
+            raw = str(member.get("post_history_instructions") or "").strip()
+            if not raw and member.get("card"):
+                try:
+                    raw = (load_character_card(member["card"]).get("post_history_instructions") or "").strip()
+                except Exception:
+                    raw = ""
+        if not raw:
+            return ""
+        try:
+            rendered = render_macros(
+                raw, getattr(store, "player_name", "") or "冒险者", speaker_name or "成员",
+                messages=messages,
+            ).strip()
+        except Exception:
+            rendered = raw
+        if not rendered:
+            return ""
+        return "【后置角色指令】\n" + rendered
+
+    def start_group_opening():
+        """新群聊会话：第一顺位未静音成员的固定开场白直接输出，不再让模型改写。
+
+        未配置开场白时沿用旧行为，让模型生成；手动模式仍由玩家点成员名指定。
+        """
+        if chat_busy():
+            return False
+        if not getattr(store, "is_group_chat", False):
+            return False
+        if (getattr(store, "group_mode", "") or "") == "manual":
+            renpy.notify("手动模式：请点击上方成员名，指定第一位发言者")
+            return False
+        members = group_active_members()
+        if not members:
+            return False
+        speaker = members[0]
+        text = _group_member_first_message(speaker)
+        ## 如果玩家在角色卡页为这张卡选了备用开场白，群聊首位开场时也沿用该选择。
+        if (speaker.get("card") and speaker.get("card") == (persistent.character_card_file or "")):
+            chosen_greeting = (getattr(persistent, "character_first_message", "") or "").strip()
+            if chosen_greeting:
+                try:
+                    if chosen_greeting in get_character_greetings(load_character_card(speaker["card"])):
+                        text = chosen_greeting
+                except Exception:
+                    pass
+        if not text:
+            return start_group_reply()
+        name = speaker.get("name") or "成员"
+        card = speaker.get("card") or ""
+        try:
+            opening = render_macros(
+                text, getattr(store, "player_name", "") or "冒险者", name,
+                messages=getattr(store, "messages", None),
+            ).strip()
+        except Exception:
+            opening = text.strip()
+        if not opening:
+            return start_group_reply()
+        store.messages.append({
+            "role": "assistant", "content": opening,
+            "candidates": [opening], "cand_index": 0,
+            "speaker": name, "speaker_card": card,
+            "is_error": False,
+        })
+        store.generating_speaker = None
+        group_note_speaker_spoke(name, card)
+        group_prepare_user_turn()
+        if int(getattr(store, "group_auto_remaining", 0) or 0) > 0:
+            store.group_auto_pending = True
+        try:
+            save_current_session()
+        except Exception:
+            pass
+        renpy.restart_interaction()
+        return True
 
     def group_speak_as(card="", name=""):
         if chat_busy():
@@ -621,17 +838,23 @@ init python:
             parts.append("【玩家设定】\n" + render_macros(persona_desc, user, sp_name, messages=msgs))
         parts.append(
             "【群聊规则】\n"
-            "1. 只以「%s」的身份发言，只写 %s 自己的台词、动作与心理；不要替玩家或其他角色说话、行动或下结论。\n"
+            "1. 只以「%s」的身份发言，只写 %s 自己的台词、动作与心理；历史里其他成员署名的发言是其他角色说的，不是你的台词，不要借用他们的第一人称经历、口癖或随身物品。不要替玩家或其他角色说话、行动或下结论。\n"
             "2. 直接输出发言正文，不要加「%s：」之类的前缀，也不要输出角色名标题。\n"
             "3. 紧扣上一条消息自然接续，不重复别人已经说过的内容；可以回应其他角色，但把她们的后续反应留给她们自己。\n"
             "4. 保持角色设定与既有剧情一致。" % (sp_name, sp_name, sp_name)
         )
         try:
-            wi_block = build_world_info_block(msgs, sp_name)
+            wi_block = build_world_info_block(msgs, sp_name, sp_card)
         except Exception:
             wi_block = ""
         if wi_block:
             parts.append(wi_block)
+        try:
+            post_block = _group_member_post_history(sp_member, sp_name, msgs)
+        except Exception:
+            post_block = ""
+        if post_block:
+            parts.append(post_block)
         summary_active = False
         summary_covers = False
         summary_text = ""
@@ -677,8 +900,28 @@ init python:
             if role == "user":
                 formatted.append({"role": "user", "content": "%s：%s" % (user, content)})
             elif role == "assistant":
-                spk = m.get("speaker") or sp_name or "成员"
-                formatted.append({"role": "assistant", "content": "%s：%s" % (spk, content)})
+                m_card = str(m.get("speaker_card") or "")
+                m_name = str(m.get("speaker") or "")
+                if m_card or m_name:
+                    is_self = ((m_card and sp_card and m_card == sp_card)
+                               or (not (m_card and sp_card) and m_name and m_name == sp_name))
+                    if is_self:
+                        ## 只保留当前发言者自己过去的回复为 assistant 角色，
+                        ## 否则模型会把其他成员此前的台词当成自己上一次说过的。
+                        formatted.append({"role": "assistant", "content": content})
+                    else:
+                        spk = m_name or m_card or "其他成员"
+                        formatted.append({
+                            "role": "user",
+                            "content": "【其他角色发言｜%s】\n%s" % (spk, content),
+                        })
+                else:
+                    ## 兼容早于 speaker 字段的旧群聊记录：不伪造成当前发言者，
+                    ## 否则模型会把上一位未知成员的话当成自己说过的。
+                    formatted.append({
+                        "role": "user",
+                        "content": "【旧群聊记录（未署名成员）】\n%s" % content,
+                    })
         trimmed = False
         try:
             limit = get_history_limit()
@@ -702,10 +945,9 @@ init python:
                 formatted.pop(0)
         sent_dialog = len(formatted)
         cue = GROUP_NEXT_CUE_TEMPLATE % (sp_name, sp_name)
-        if formatted and formatted[-1].get("role") == "user":
-            formatted[-1]["content"] = (formatted[-1].get("content") or "") + "\n\n" + cue
-        else:
-            formatted.append({"role": "user", "content": cue})
+        ## 始终以一条独立的“本轮发言者”提示收尾，不拼进其他角色/玩家的
+        ## 发言正文里，避免模型把上一位发言者误认为本轮 assistant。
+        formatted.append({"role": "user", "content": cue})
         out = [{"role": "system", "content": system_content}]
         out.extend(formatted)
         if return_meta:
@@ -799,7 +1041,8 @@ screen group_manager(entry_mode=False):
                                                 text escape_ui_text(grp["name"]) color "#ffffff" size 20 bold True substitute False
                                                 if getattr(store, "is_group_chat", False) and (getattr(store, "group_id", "") or "") == grp["id"]:
                                                     text "当前" color "#bdbdbd" size 14 yalign 0.5
-                                            text escape_ui_text("模式：" + GROUP_MODES_SHORT.get(grp["mode"], grp["mode"]) + " / " + str(len(grp["members"])) + " 位成员：" + _mnames) color "#b5b5b5" size 14 substitute False
+                                            $ _auto_label = ((" / 自动连发 ≤%d" % grp.get("auto_reply_limit", GROUP_AUTO_LIMIT_DEFAULT)) if (grp.get("auto_reply") and grp["mode"] != "manual") else "")
+                                            text escape_ui_text("模式：" + GROUP_MODES_SHORT.get(grp["mode"], grp["mode"]) + _auto_label + " / " + str(len(grp["members"])) + " 位成员：" + _mnames) color "#b5b5b5" size 14 substitute False
                                             $ _scene_line = ("场景：" + _preview[:40] + ("…" if len(_preview) > 40 else "")) if _preview else "场景：未填写（可只靠角色卡互动）"
                                             text escape_ui_text(_scene_line) color "#888888" size 14 substitute False
                                             text escape_ui_text("更新：" + str(grp.get("updated") or "")) color "#777777" size 13 substitute False
@@ -864,6 +1107,8 @@ screen group_editor(group_id=""):
     default g_name = ((_read_group(group_id) or {}).get("name", "") if group_id else "")
     default g_desc = ((_read_group(group_id) or {}).get("description", "") if group_id else "")
     default g_mode = ((_read_group(group_id) or {}).get("mode", "round_robin") if group_id else "round_robin")
+    default g_auto_reply = bool((_read_group(group_id) or {}).get("auto_reply", False)) if group_id else False
+    default g_auto_limit = _group_clamp_auto_limit((_read_group(group_id) or {}).get("auto_reply_limit", GROUP_AUTO_LIMIT_DEFAULT)) if group_id else GROUP_AUTO_LIMIT_DEFAULT
     default g_members = build_group_editor_members(_read_group(group_id) if group_id else None)
     default g_name_value = ScreenVariableInputValue("g_name")
     default g_desc_value = ScreenVariableInputValue("g_desc")
@@ -943,12 +1188,41 @@ screen group_editor(group_id=""):
                 spacing 14
                 yalign 0.5
                 text "发言模式：" color "#bdbdbd" size 18 yalign 0.5
-                for _mk in ("round_robin", "random", "manual"):
+                for _mk in ("round_robin", "random", "natural", "manual"):
                     textbutton GROUP_MODES.get(_mk, _mk):
                         text_size 18
                         text_color ("#4caf50" if g_mode == _mk else "#888888")
                         text_hover_color "#ffffff"
                         action SetScreenVariable("g_mode", _mk)
+
+            hbox:
+                spacing 14
+                yalign 0.5
+                text "连续自动发言：" color "#bdbdbd" size 18 yalign 0.5
+                textbutton ("开启" if g_auto_reply else "关闭"):
+                    text_size 18
+                    text_color ("#4caf50" if g_auto_reply else "#888888")
+                    text_hover_color "#ffffff"
+                    sensitive (g_mode != "manual")
+                    action ToggleScreenVariable("g_auto_reply")
+                text "每轮最多连续发言人数" color "#888888" size 16 yalign 0.5
+                textbutton "-":
+                    text_size 20
+                    text_color "#bdbdbd"
+                    text_hover_color "#ffffff"
+                    action SetScreenVariable("g_auto_limit", max(GROUP_AUTO_LIMIT_MIN, g_auto_limit - 1))
+                text (str(g_auto_limit)) color "#ffffff" size 19 xminimum 28 text_align 0.5 yalign 0.5
+                textbutton "+":
+                    text_size 20
+                    text_color "#bdbdbd"
+                    text_hover_color "#ffffff"
+                    action SetScreenVariable("g_auto_limit", min(GROUP_AUTO_LIMIT_MAX, g_auto_limit + 1))
+                if g_mode == "manual":
+                    text "手动模式不自动续话" color "#888888" size 14 yalign 0.5
+                elif not g_auto_reply:
+                    text "每轮仅一位成员回复" color "#888888" size 14 yalign 0.5
+                else:
+                    text ("开启：自动接续至多 %d 位成员" % g_auto_limit) color "#8fd694" size 14 yalign 0.5
 
             fixed:
                 xfill True
@@ -1043,7 +1317,7 @@ screen group_editor(group_id=""):
                     text_size 24
                     text_color "#ffffff"
                     text_hover_color "#4caf50"
-                    action Function(save_group_from_editor, group_id, g_name, g_desc, g_mode, g_members)
+                    action Function(save_group_from_editor, group_id, g_name, g_desc, g_mode, g_members, g_auto_reply, g_auto_limit)
                 textbutton "取消":
                     text_size 24
                     text_color "#bdbdbd"

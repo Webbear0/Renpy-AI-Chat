@@ -10,8 +10,8 @@
 |---|---|
 | 对话与生成 | 流式回复、停止生成、重新生成与候选 Swipe、继续、编辑、删除、会话分支、错误气泡 |
 | 提示词与人设 | System Prompt 草稿与「应用到当前游戏」、提示词库、参数预设、人设库、提示词组装器、宏系统 |
-| 角色与世界观 | Character Card V2/V3 JSON/PNG 导入导出、PNG 头像、内嵌 `character_book`、世界书关键词/概率/预算触发注入 |
-| 会话与群聊 | 多会话 JSON、自动标题、载入/删除/分支；多角色群聊支持轮询、按健谈度随机、手动指定、静音 |
+| 角色与世界观 | Character Card V2/V3 JSON/PNG 导入导出、PNG 头像、备用开场白选择、`post_history_instructions`、内嵌 `character_book`、世界书递归/互斥分组/角色绑定 |
+| 会话与群聊 | 多会话 JSON、自动标题、载入/删除/分支、聊天记录导入导出与全量备份；群聊支持轮询、随机、自然顺序（点名优先）、手动指定、静音、连续自动发言 |
 | 记忆与预算 | 长期记忆摘要（手动/自动）、上下文预算、历史窗口、token 用量提示、API 实际 usage 显示 |
 | 连接与参数 | API 地址/Key/模型、温度/top_p/最大回复/超时/惩罚项/seed/停止词等生成参数 |
 
@@ -34,9 +34,10 @@
 
 ## 提示词与宏
 
-- **角色卡**：支持 Character Card V2/V3 JSON 和带 `chara` / `ccv3` 元数据的 PNG；导入 PNG 时图片会自动作为头像。卡片的 `system_prompt`、`description`、`personality`、`scenario`、`mes_example` 会合并为 System Prompt，支持 `first_mes`、`alternate_greetings`、`tags` 等常见字段。
-- **世界书**：支持关键词、次要关键词、常驻、优先级、概率、扫描深度、注入预算；可导入 SillyTavern World Info JSON。
+- **角色卡**：支持 Character Card V2/V3 JSON 和带 `chara` / `ccv3` 元数据的 PNG；导入 PNG 时图片会自动作为头像，编辑器可导入 PNG 头像。卡片的 `system_prompt`、`description`、`personality`、`scenario`、`mes_example` 会合并为 System Prompt；`post_history_instructions` 会作为本条回复的后置角色指令。角色卡列表的「开场白」按钮可选择主开场白或 `alternate_greetings` 中的备用开场白（新会话生效）。
+- **世界书**：支持关键词、次要关键词、常驻、优先级、概率、扫描深度、注入预算；可导入 SillyTavern World Info JSON。支持递归触发（全局 0–5 层，条目可设「可被递归触发」「其正文继续触发」）、互斥分组（同组每轮只注入优先级最高的一条）以及角色绑定（留空=所有角色，可绑定角色卡文件名/角色名）。
 - **提示词组装器**：按顺序拼装 System 消息，或按深度将条目插入对话历史；来源可引用主提示词、人设、世界书、长期记忆摘要或自定义文本。
+- **聊天记录与备份**：会话管理中可单独导出任意会话，也可把全部会话备份为一个 JSON；「导入记录 / 备份」会校验后合并为新的会话（不覆盖现有记录）。导出包含完整消息、分支候选、提示词/角色卡/人设快照、记忆摘要和群聊设置。
 - **常用宏**：`{{user}}` / `{{player_name}}`、`{{char}}`、`{{date}}`、`{{time}}`、`{{datetime}}`、`{{weekday}}`、`{{timestamp}}`、`{{random:a,b}}`、`{{pick:a,b}}`、`{{roll:2d6+3}}`、`{{lastMessage}}`、`{{lastUserMessage}}`、`{{lastCharMessage}}`、`{{newline}}`、`{{space}}`。宏最多展开 8 轮，未知宏原样保留。
 - 旧式占位符 `{player_name}` / `{char}` 仍可用；`{{char}}` 会替换为当前角色名。
 
@@ -98,6 +99,7 @@ Windows 用户数据目录通常为：
 - 本游戏不使用 Ren'Py 内置存档，Esc / 右键不会打开默认存档菜单；返回标题请点聊天顶栏「标题」。
 - `game/saves/`、`game/cache/`、`*.rpyc`、`*.rpymc` 与根目录日志属于运行产物，已被 `.gitignore` 忽略，**不应提交到 Git**。
 - **API Key 仅保存在本机 `persistent` 中（压缩存储，可逆向还原）**。不要把 `game/saves/`、`%APPDATA%\RenPy\...`、截图或日志上传或发给他人；若曾泄露，请立即到服务商后台吊销并更换 Key。
+- **聊天记录导出/备份是未加密 JSON**，包含完整消息、提示词、角色卡/人设快照和群聊设置；请私密保存，不要上传到公开仓库或分享给他人。
 - 对外发布的长期方案应使用后端代理保存 API Key，或让玩家使用自己的 Key。
 - 本项目为课堂原型。启动报错时先查看项目根目录的 `traceback.txt`；修改 `.rpy` 后可在游戏窗口按 `Shift+R` 热重载。
 - Noto Sans SC 字体按 SIL Open Font License 分发，许可文本见 `game/NotoSansSC-OFL.txt`。

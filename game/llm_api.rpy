@@ -194,7 +194,9 @@ init python:
 
         ## 草稿里的提示词来源变了（库文件 / Markdown / 剪贴板 / 清空）：现在才
         ## 真正提交角色身份重置；单纯编辑同一角色卡的提示词不会换掉角色名。
-        if (persistent.prompt_source or "") != (getattr(store, "active_prompt_source", "") or ""):
+        new_source = persistent.prompt_source or ""
+        if (new_source != (getattr(store, "active_prompt_source", "") or "")
+                and not new_source.startswith("角色卡：")):
             reset_character_identity()
 
         name = getattr(store, "player_name", "") or "冒险者"
@@ -257,6 +259,10 @@ init python:
         不会把报错文本拼进已输出的 AI 回复正文。"""
         pass
 
+    class _LLMRetryableStreamError(_LLMStreamError):
+        """未收到任何正文的空回复：群聊自动重试有限次数，已有半截正文不重发。"""
+        pass
+
     def _format_api_error_payload(err):
         """把 API / 网关返回的 error 字段（字符串或对象）整理成一行错误提示。"""
         if isinstance(err, builtins.dict):
@@ -271,6 +277,22 @@ init python:
             except Exception:
                 return "[错误] API 返回错误：%s" % err
         return "[错误] API 返回错误：%s" % (err or "未知错误")
+
+    def build_character_post_history_block(messages=None):
+        """把当前角色卡的 post_history_instructions 作为 system 末段注入。"""
+        raw = (getattr(persistent, "character_post_history_instructions", "") or "").strip()
+        if not raw:
+            return ""
+        try:
+            rendered = render_macros(
+                raw, getattr(store, "player_name", "") or "冒险者",
+                getattr(persistent, "character_name", "") or "AI", messages=messages,
+            ).strip()
+        except Exception:
+            rendered = raw
+        if not rendered:
+            return ""
+        return "【后置角色指令】\n" + rendered
 
     def clean_messages_for_api(messages, return_meta=False):
         """
@@ -365,6 +387,14 @@ init python:
             wi_block = ""
         if wi_block:
             suffix_parts.append(wi_block)
+        try:
+            post_block = build_character_post_history_block(messages)
+        except Exception:
+            post_block = ""
+        if post_block:
+            ## 只保留唯一的 leading system：部分 OpenAI 兼容网关（含 DeepSeek）
+            ## 会拒绝历史末尾的第二条 system 消息。
+            suffix_parts.append(post_block)
 
         if suffix_parts:
             base = system_msg.get("content") or ""
@@ -739,6 +769,34 @@ init python:
                 msg["fresh_turn"] = True
         return msg
 
+    def _stream_with_empty_retry(messages, token, allow_retry=False, max_retries=2):
+        """群聊成员偶尔收到 200 空流时，同一位成员自动重试（最多两次）。
+
+        只有“完全没有正文”的错误才重发；一旦已经输出任何片段，绝不重试，
+        否则会把半截回复与重试结果重复拼接。每次尝试仍受 token/cancel 控制。
+        """
+        retries = 0
+        while True:
+            got_content = False
+            retry = False
+            for chunk in call_llm_api_stream(messages, token):
+                if isinstance(chunk, _LLMStreamError):
+                    if (allow_retry and not got_content
+                            and isinstance(chunk, _LLMRetryableStreamError)
+                            and retries < max_retries):
+                        retries += 1
+                        retry = True
+                        break
+                    yield chunk
+                    return
+                got_content = True
+                yield chunk
+            if not retry:
+                return
+            if (token != getattr(_chat_runtime, "gen_token", token)
+                    or getattr(store, "cancel_generation", False)):
+                return
+
     def run_llm_thread(token=None):
         """
         后台线程工作函数 — 调用 API 并更新游戏状态。
@@ -771,7 +829,7 @@ init python:
         try:
             if _stale():
                 return
-            for chunk in call_llm_api_stream(store.messages, token):
+            for chunk in _stream_with_empty_retry(store.messages, token, bool(group_ctx)):
                 if _stale():
                     return
                 if getattr(store, "cancel_generation", False):
@@ -901,6 +959,7 @@ init python:
             # 自动摘要的触发与结算都在 is_thinking 仍为 True（聊天忙锁仍持有）
             # 时完成；否则清掉 busy 到设置 is_summarizing 之间，主线程可以重入，
             # 新发送的 is_thinking 会被旧收尾错误清掉。
+            last_err = True
             try:
                 msgs_now = getattr(store, "messages", None)
                 last_msg = msgs_now[-1] if msgs_now else None
@@ -912,6 +971,13 @@ init python:
                 _chat_runtime.mem_active = False
             if _stale():
                 return
+            try:
+                if group_ctx:
+                    group_auto_after_reply(
+                        bool(not last_err and not stopped and not getattr(store, "cancel_generation", False))
+                    )
+            except Exception:
+                pass
             store.is_thinking = False
             store.is_streaming = False
             store.generating_speaker = None
@@ -1098,7 +1164,7 @@ init python:
                         break
 
                 if first_line is None:
-                    yield _LLMStreamError("[错误] API 返回了空响应（没有可读取的流式内容）。")
+                    yield _LLMRetryableStreamError("[错误] API 返回了空响应（没有可读取的流式内容）。")
                     return
 
                 # 兼容 HTTP 200 但网关忽略 stream:true，直接返回普通 OpenAI JSON 的情况。
@@ -1138,7 +1204,7 @@ init python:
                     if plain_text and str(plain_text).strip():
                         yield str(plain_text)
                     else:
-                        yield _LLMStreamError("[错误] API 返回了 HTTP 200 的普通 JSON，但其中没有回复正文。")
+                        yield _LLMRetryableStreamError("[错误] API 返回了 HTTP 200 的普通 JSON，但其中没有回复正文。")
                     return
 
                 def _lines():
@@ -1239,12 +1305,12 @@ init python:
                             "[错误] 流提前结束：没有收到 [DONE] 或 finish_reason，已保留收到的片段。"
                         )
                     else:
-                        yield _LLMStreamError(
-                            "[错误] API 返回了空回复（流提前结束）。请检查网关兼容性后重试。"
-                        )
+                            yield _LLMRetryableStreamError(
+                                "[错误] API 返回了空回复（流提前结束）。请检查网关兼容性后重试。"
+                            )
                     return
                 if not saw_content:
-                    yield _LLMStreamError("[错误] API 返回了空回复（只有空白或没有正文）。请检查网关兼容性后重试。")
+                    yield _LLMRetryableStreamError("[错误] API 返回了空回复（只有空白或没有正文）。请检查网关兼容性后重试。")
                     return
 
         except TimeoutError as e:

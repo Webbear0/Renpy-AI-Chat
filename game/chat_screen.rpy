@@ -65,6 +65,11 @@ screen chat_ui():
     $ chat_area_top = top_bar_h + 1 + group_bar_h
     $ input_bar_h = 104
 
+    ## 群聊连续自动发言：后台回复线程只置待办标记，由主线程的低速 timer
+    ## 启动下一位成员，避免从工作线程直接再次 invoke_in_thread。
+    if is_group:
+        timer 0.25 repeat True action Function(group_auto_tick)
+
     ## 屏幕变量：当前输入框内容
     default current_input = ""
 

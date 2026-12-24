@@ -15,6 +15,7 @@ init python:
     import json
     import os
     import re
+    import tempfile
     import time
     import uuid
 
@@ -73,19 +74,17 @@ init python:
         except Exception:
             return default
 
-    def _read_session_record(path):
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-        except Exception:
-            return None
+    def _normalize_session_record_data(data, fallback_id=""):
         if not isinstance(data, builtins.dict):
             return None
-        msgs = copy_messages(data.get("messages") or [])
+        raw_messages = data.get("messages")
+        if not isinstance(raw_messages, builtins.list):
+            return None
+        msgs = copy_messages(raw_messages)
         if not msgs:
             return None
         return {
-            "id": str(data.get("id") or os.path.splitext(os.path.basename(path))[0]),
+            "id": str(data.get("id") or fallback_id or ("s_" + uuid.uuid4().hex[:12])),
             "title": str(data.get("title") or "新对话"),
             "custom_title": bool(data.get("custom_title", False)),
             "created": str(data.get("created") or ""),
@@ -100,6 +99,7 @@ init python:
             "character_name": str(data.get("character_name") or "AI"),
             "character_first_message": str(data.get("character_first_message") or ""),
             "character_card_file": str(data.get("character_card_file") or ""),
+            "character_post_history_instructions": str(data.get("character_post_history_instructions") or ""),
             "memory_summary": str(data.get("memory_summary") or ""),
             "memory_summary_count": max(0, _session_int(data.get("memory_summary_count", 0), 0)),
             "memory_summary_updated": str(data.get("memory_summary_updated") or ""),
@@ -108,9 +108,19 @@ init python:
             "group_name": str(data.get("group_name") or ""),
             "group_desc": str(data.get("group_desc") or ""),
             "group_mode": str(data.get("group_mode") or "round_robin"),
-            "group_members": copy_group_members(data.get("group_members") or []),
+            "group_members": copy_group_members(data.get("group_members") if isinstance(data.get("group_members"), builtins.list) else []),
             "group_turn_index": max(0, _session_int(data.get("group_turn_index", 0), 0)),
+            "group_auto_reply": bool(data.get("group_auto_reply", False)),
+            "group_auto_limit": _group_clamp_auto_limit(data.get("group_auto_limit", GROUP_AUTO_LIMIT_DEFAULT)),
         }
+
+    def _read_session_record(path):
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except Exception:
+            return None
+        return _normalize_session_record_data(data, os.path.splitext(os.path.basename(path))[0])
 
     def _write_session_record(record):
         path = _session_path(record["id"])
@@ -216,6 +226,7 @@ init python:
             "character_name": persistent.character_name or "AI",
             "character_first_message": persistent.character_first_message or "",
             "character_card_file": persistent.character_card_file or "",
+            "character_post_history_instructions": getattr(persistent, "character_post_history_instructions", "") or "",
             "memory_summary": getattr(store, "memory_summary", "") or "",
             "memory_summary_count": max(0, _session_int(getattr(store, "memory_summary_count", 0), 0)),
             "memory_summary_updated": getattr(store, "memory_summary_updated", "") or "",
@@ -226,6 +237,8 @@ init python:
             "group_mode": getattr(store, "group_mode", "round_robin") or "round_robin",
             "group_members": copy_group_members(getattr(store, "group_members", []) or []),
             "group_turn_index": max(0, _session_int(getattr(store, "group_turn_index", 0), 0)),
+            "group_auto_reply": bool(getattr(store, "group_auto_reply", False)),
+            "group_auto_limit": _group_clamp_auto_limit(getattr(store, "group_auto_limit", GROUP_AUTO_LIMIT_DEFAULT)),
         }
 
     def start_new_session():
@@ -343,6 +356,10 @@ init python:
             store.group_mode = rec["group_mode"]
             store.group_members = copy_group_members(rec["group_members"])
             store.group_turn_index = rec["group_turn_index"]
+            store.group_auto_reply = rec["group_auto_reply"]
+            store.group_auto_limit = rec["group_auto_limit"]
+            store.group_auto_remaining = 0
+            store.group_auto_pending = False
             ## 群聊会话只恢复群聊状态；不要用群聊场景覆盖 persistent 里的单聊
             ## System Prompt / 角色卡身份，避免切回单聊时提示词丢失。
         else:
@@ -353,6 +370,10 @@ init python:
             store.group_mode = "round_robin"
             store.group_members = []
             store.group_turn_index = 0
+            store.group_auto_reply = False
+            store.group_auto_limit = GROUP_AUTO_LIMIT_DEFAULT
+            store.group_auto_remaining = 0
+            store.group_auto_pending = False
             persistent.system_prompt = rec["prompt"]
             persistent.prompt_source = rec["prompt_source"]
             persistent.prompt_sync_locked = True
@@ -361,6 +382,7 @@ init python:
             persistent.character_name = rec["character_name"] or "AI"
             persistent.character_first_message = rec["character_first_message"]
             persistent.character_card_file = rec["character_card_file"]
+            persistent.character_post_history_instructions = rec["character_post_history_instructions"]
         store.memory_summary = rec["memory_summary"]
         store.memory_summary_count = rec["memory_summary_count"]
         store.memory_summary_updated = rec["memory_summary_updated"]
@@ -399,9 +421,197 @@ init python:
             return
         if (persistent.current_session_id or "") == session_id:
             persistent.current_session_id = ""
+            ## 删除当前会话时取消尚未触发的自动连发，防止 timer 启动新回复又把
+            ## 已删除会话经 save_current_session 自动另存复活。
+            try:
+                group_cancel_auto_chain()
+            except Exception:
+                pass
             renpy.notify("已删除当前会话；继续聊天时会自动另存为新会话")
         else:
             renpy.notify("已删除会话")
+        renpy.restart_interaction()
+
+    CHAT_EXPORT_FORMAT = "renpy_ai_chat_session"
+    CHAT_BACKUP_FORMAT = "renpy_ai_chat_backup"
+    CHAT_IMPORT_MAX_BYTES = 64 * 1024 * 1024
+
+    def _unique_import_title(title, used_titles):
+        base = (title or "导入会话").strip()[:40] or "导入会话"
+        if base not in used_titles:
+            return base
+        index = 2
+        while True:
+            suffix = " (%d)" % index
+            candidate = base[:40 - len(suffix)] + suffix
+            if candidate not in used_titles:
+                return candidate
+            index += 1
+
+    def _write_portable_chat_json(save_path, payload):
+        save_path = ensure_file_extension(save_path, "json")
+        encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        if len(encoded) > CHAT_IMPORT_MAX_BYTES:
+            raise ValueError("导出内容超过 %d MB 上限，无法保证之后能重新导入；请拆分会话导出" % (CHAT_IMPORT_MAX_BYTES // (1024 * 1024)))
+        target_dir = os.path.dirname(save_path) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".chat_export_", suffix=".tmp", dir=target_dir)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(encoded)
+            os.replace(tmp, save_path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            raise
+        return save_path
+
+    def export_chat_session(session_id=""):
+        """导出一个会话（含消息、快照与摘要）为可移植 JSON。"""
+        sid = str(session_id or persistent.current_session_id or "").strip()
+        if not sid:
+            renpy.notify("当前没有可导出的会话")
+            return
+        rec = _read_session_record(_session_path(sid))
+        if not rec:
+            renpy.notify("读取要导出的会话失败")
+            return
+        try:
+            base = sanitize_filename(rec.get("title") or "会话记录", "chat")[:60]
+            save_path = choose_save_file(
+                base + ".json", "导出会话记录",
+                "聊天记录 JSON (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0", "json",
+            )
+        except Exception as e:
+            renpy.notify("打开导出文件对话框失败：" + str(e))
+            return
+        if not save_path:
+            return
+        payload = {
+            "format": CHAT_EXPORT_FORMAT, "version": 1,
+            "exported_at": _now_text(), "session": rec,
+        }
+        try:
+            save_path = _write_portable_chat_json(save_path, payload)
+        except Exception as e:
+            renpy.notify("导出会话失败：" + str(e))
+            return
+        renpy.notify("已导出会话：%s" % os.path.basename(save_path))
+
+    def export_all_chat_sessions_backup():
+        """把所有会话打包为一个可恢复的备份 JSON。"""
+        recs = _all_session_records()
+        if not recs:
+            renpy.notify("暂无历史会话可备份")
+            return
+        try:
+            default_name = "renpy_ai_chat_backup_%s.json" % time.strftime("%Y%m%d_%H%M%S")
+            save_path = choose_save_file(
+                default_name, "备份全部会话",
+                "会话备份 JSON (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0", "json",
+            )
+        except Exception as e:
+            renpy.notify("打开备份文件对话框失败：" + str(e))
+            return
+        if not save_path:
+            return
+        payload = {
+            "format": CHAT_BACKUP_FORMAT, "version": 1,
+            "exported_at": _now_text(), "sessions": recs,
+        }
+        try:
+            save_path = _write_portable_chat_json(save_path, payload)
+        except Exception as e:
+            renpy.notify("备份全部会话失败：" + str(e))
+            return
+        try:
+            all_files = [fn for fn in os.listdir(get_sessions_dir()) if fn.lower().endswith(".json")]
+            missing = max(0, len(all_files) - len(recs))
+        except Exception:
+            missing = 0
+        extra = ("；另有 %d 个会话文件无法读取，未包含在备份中" % missing) if missing else ""
+        renpy.notify("已备份 %d 个会话：%s%s" % (len(recs), os.path.basename(save_path), extra))
+
+    def import_chat_sessions_dialog():
+        """导入本程序导出的单个会话 JSON 或全量备份 JSON；总是合并为新会话。"""
+        try:
+            path = choose_file(
+                get_export_dir(), "导入聊天记录 / 会话备份",
+                "聊天记录或备份 JSON (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0",
+                "json", '{"json"}', "聊天记录或备份 JSON (*.json) | *.json",
+            )
+        except Exception as e:
+            renpy.notify("打开导入文件对话框失败：" + str(e))
+            return
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(CHAT_IMPORT_MAX_BYTES + 1)
+            if len(raw) > CHAT_IMPORT_MAX_BYTES:
+                raise ValueError("备份文件超过 %d MB 上限" % (CHAT_IMPORT_MAX_BYTES // (1024 * 1024)))
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("gb18030")
+            data = json.loads(text)
+            if isinstance(data, builtins.dict) and data.get("format") == CHAT_EXPORT_FORMAT:
+                raw_sessions = [data.get("session")]
+            elif isinstance(data, builtins.dict) and data.get("format") == CHAT_BACKUP_FORMAT:
+                raw_sessions = data.get("sessions")
+                if not isinstance(raw_sessions, builtins.list):
+                    raise ValueError("备份文件缺少 sessions 列表")
+            else:
+                raise ValueError("无法识别的聊天记录格式（请选择本程序导出的会话 JSON 或全量备份）")
+            if not isinstance(raw_sessions, builtins.list):
+                raise ValueError("聊天记录格式无效")
+        except Exception as e:
+            renpy.notify("导入聊天记录失败：" + str(e))
+            return
+
+        existing = _all_session_records()
+        used_titles = set(r["title"] for r in existing)
+        imported = 0
+        skipped = 0
+        for raw_rec in raw_sessions:
+            try:
+                rec = _normalize_session_record_data(raw_rec)
+            except Exception:
+                rec = None
+            if not rec:
+                skipped += 1
+                continue
+            ## 导入文件可能被第三方转发/修改：只保留首条 system 与可见 user/assistant
+            ## 对话，丢弃额外隐藏 system、_auto 指令等不可见内容，避免静默注入提示词。
+            clean_messages = []
+            for mi, msg in enumerate(rec["messages"]):
+                role = msg.get("role")
+                if mi == 0 and role == "system":
+                    clean_messages.append(msg)
+                elif role in ("user", "assistant") and not msg.get("_auto"):
+                    clean_messages.append(msg)
+            rec["messages"] = clean_messages
+            if not rec["messages"]:
+                skipped += 1
+                continue
+            rec["id"] = "s_" + uuid.uuid4().hex[:12]
+            rec["title"] = _unique_import_title(rec.get("title"), used_titles)
+            used_titles.add(rec["title"])
+            if not rec.get("created"):
+                rec["created"] = _now_text()
+            rec["updated"] = _now_text()
+            eligible = sum(1 for m in rec["messages"] if is_dialog_visible_msg(m))
+            rec["memory_summary_count"] = min(rec["memory_summary_count"], eligible)
+            try:
+                _write_session_record(rec)
+                imported += 1
+            except Exception:
+                skipped += 1
+        if imported:
+            renpy.notify("已导入 %d 个会话%s" % (imported, ("，跳过 %d 个无效/失败记录" % skipped) if skipped else ""))
+        else:
+            renpy.notify("没有导入任何会话（跳过 %d 个无效记录）" % skipped)
         renpy.restart_interaction()
 
     def create_branch_session(messages_prefix, title):
@@ -444,7 +654,7 @@ init python:
                 return
             renpy.restart_interaction()
             if group_active_members():
-                start_group_reply()
+                start_group_opening()
             return
         ## 之前若刚删除了当前会话，current_session_id 为空；不要在这里先
         ## save_current_session()，否则旧消息会被自动另存为一份“复活”的会话。
@@ -524,11 +734,11 @@ screen session_manager():
 
             fixed:
                 xfill True
-                ysize 52
+                ysize 96
                 hbox:
                     spacing 10
                     xalign 0.0
-                    yalign 0.5
+                    yalign 0.0
                     text "当前标题" color "#bdbdbd" size 17 yalign 0.5
                     frame:
                         background "#2a2a2a"
@@ -557,11 +767,26 @@ screen session_manager():
                         action Function(rename_current_session, rename_text)
                 textbutton "新建会话":
                     xalign 1.0
-                    yalign 0.5
+                    yalign 0.0
                     text_size 18
                     text_color "#ffffff"
                     text_hover_color "#4caf50"
                     action [Function(start_new_session_from_current), Hide("session_manager"), Return("__session_loaded__")]
+                hbox:
+                    spacing 18
+                    xalign 0.0
+                    yalign 1.0
+                    textbutton "导入记录 / 备份":
+                        text_size 17
+                        text_color "#bdbdbd"
+                        text_hover_color "#ffffff"
+                        action Function(import_chat_sessions_dialog)
+                    textbutton "备份全部会话":
+                        text_size 17
+                        text_color "#bdbdbd"
+                        text_hover_color "#ffffff"
+                        action Function(export_all_chat_sessions_backup)
+                    text "导入会作为新会话合并，不覆盖现有记录；备份文件包含所有会话快照。" color "#888888" size 14 yalign 0.5
 
             frame:
                 background "#2a2a2a"
@@ -609,6 +834,11 @@ screen session_manager():
                                             yalign 0.5
                                             hbox:
                                                 spacing 14
+                                                textbutton "导出":
+                                                    text_size 18
+                                                    text_color "#bdbdbd"
+                                                    text_hover_color "#ffffff"
+                                                    action Function(export_chat_session, sess["id"])
                                                 textbutton "载入":
                                                     text_size 18
                                                     text_color "#bdbdbd"

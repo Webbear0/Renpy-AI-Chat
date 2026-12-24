@@ -69,6 +69,10 @@ label start:
         group_members = []
         group_turn_index = 0
         generating_speaker = None
+        group_auto_reply = False
+        group_auto_limit = 3
+        group_auto_remaining = 0
+        group_auto_pending = False
         pending_swipe = None
         is_thinking = False
         is_streaming = False

@@ -227,11 +227,45 @@ init python:
     # ------------------------------------------------------------------------
     _AVATAR_DISPLAY_CACHE = {}
     _AVATAR_DISPLAY_CACHE_MAX = 64
+    _CARD_AVATAR_PENDING = {"bytes": b"", "name": ""}
+    _CARD_AVATAR_PREVIEW = {"digest": None, "disp": None, "dims": None}
+
+    def _avatar_png_dimensions(data):
+        """从 PNG IHDR 读宽高；只需用于决定中心方形裁切区域。"""
+        try:
+            if (len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n"
+                    and data[12:16] == b"IHDR"):
+                width = int.from_bytes(data[16:20], "big")
+                height = int.from_bytes(data[20:24], "big")
+                if width > 0 and height > 0:
+                    return width, height
+        except Exception:
+            pass
+        return None
+
+    def _square_avatar_transform(disp, dims, size):
+        """把任意比例的图片中心裁成正方形并缩到 size×size。"""
+        try:
+            size = int(size)
+            if dims:
+                width, height = dims
+                side = min(width, height)
+                left = (width - side) // 2
+                top = (height - side) // 2
+                return renpy.display.transform.Transform(
+                    disp, crop=(left, top, side, side), xysize=(size, size)
+                )
+            ## 未知图片格式：至少保证完整显示在框内，绝不溢出。
+            return renpy.display.transform.Transform(disp, xysize=(size, size), fit="contain")
+        except Exception:
+            return None
 
     def get_character_avatar_displayable(card_filename=None, size=44):
         """
         返回卡片头像的 Ren'Py 可显示对象（正方形裁切）；没有头像时返回 None。
         不传 card_filename 时使用当前角色卡（persistent.character_card_file）。
+        注意 Ren'Py 的 fit="cover" 只放大/缩小、不裁切；非正方形头像必须先
+        计算中心 square 的 crop，再缩到 size×size，否则会溢出固定尺寸框。
         """
         if card_filename is None:
             card_filename = getattr(persistent, "character_card_file", "") or ""
@@ -246,13 +280,82 @@ init python:
                 with open(path, "rb") as f:
                     data = f.read()
                 disp = renpy.display.im.Data(data, os.path.basename(path))
+                dims = _avatar_png_dimensions(data)
                 if path not in _AVATAR_DISPLAY_CACHE and len(_AVATAR_DISPLAY_CACHE) >= _AVATAR_DISPLAY_CACHE_MAX:
                     _AVATAR_DISPLAY_CACHE.pop(next(iter(_AVATAR_DISPLAY_CACHE)))
-                _AVATAR_DISPLAY_CACHE[path] = (key, disp)
+                _AVATAR_DISPLAY_CACHE[path] = (key, disp, dims)
                 cached = _AVATAR_DISPLAY_CACHE[path]
-            return renpy.display.transform.Transform(cached[1], xysize=(size, size), fit="cover")
+            dims = cached[2] if len(cached) > 2 else None
+            return _square_avatar_transform(cached[1], dims, size)
         except Exception:
             return None
+
+    def reset_card_avatar_pending():
+        """关闭/重新打开编辑器时丢弃尚未保存的头像选择。"""
+        _CARD_AVATAR_PENDING["bytes"] = b""
+        _CARD_AVATAR_PENDING["name"] = ""
+        _CARD_AVATAR_PREVIEW.update({"digest": None, "disp": None, "dims": None})
+
+    def get_card_avatar_pending_bytes():
+        return _CARD_AVATAR_PENDING.get("bytes") or b""
+
+    def get_card_avatar_pending_name():
+        return _CARD_AVATAR_PENDING.get("name") or ""
+
+    def get_card_avatar_pending_displayable(size=64):
+        """编辑器里的待保存头像预览；没有选择时返回 None。"""
+        data = get_card_avatar_pending_bytes()
+        if not data:
+            return None
+        try:
+            digest = hashlib.sha256(data).hexdigest()
+            if _CARD_AVATAR_PREVIEW.get("digest") != digest:
+                disp = renpy.display.im.Data(data, "card_avatar_pending.png")
+                _CARD_AVATAR_PREVIEW.update({
+                    "digest": digest, "disp": disp, "dims": _avatar_png_dimensions(data),
+                })
+            return _square_avatar_transform(
+                _CARD_AVATAR_PREVIEW["disp"], _CARD_AVATAR_PREVIEW["dims"], size
+            )
+        except Exception:
+            return None
+
+    def choose_character_card_avatar_png():
+        """界面动作：只选择并校验 PNG 头像，先预览；保存角色卡时才写盘。"""
+        try:
+            path = choose_file(
+                get_character_cards_dir(),
+                "选择 PNG 头像",
+                "PNG 图片 (*.png)\0*.png\0所有文件 (*.*)\0*.*\0\0",
+                "png",
+                '{"png"}',
+                "PNG 图片 (*.png) | *.png",
+            )
+        except Exception as e:
+            renpy.notify("打开头像文件选择框失败：" + str(e))
+            return
+        if not path:
+            return
+        try:
+            if os.path.splitext(path)[1].lower() != ".png":
+                raise ValueError("头像只支持 .png 文件")
+            if os.path.getsize(path) > CARD_PNG_MAX_BYTES:
+                raise ValueError("PNG 头像超过 4 MB 上限")
+            with open(path, "rb") as f:
+                data = f.read(CARD_PNG_MAX_BYTES + 1)
+            if len(data) > CARD_PNG_MAX_BYTES:
+                raise ValueError("PNG 头像超过 4 MB 上限")
+            ## 与角色卡 PNG 共用结构校验：PNG 签名、IHDR、CRC、IEND、像素上限。
+            _png_parse_chunks(data)
+            if not _avatar_png_dimensions(data):
+                raise ValueError("不是有效的 PNG 图片")
+        except Exception as e:
+            renpy.notify("导入 PNG 头像失败：" + str(e))
+            return
+        _CARD_AVATAR_PENDING["bytes"] = data
+        _CARD_AVATAR_PENDING["name"] = os.path.basename(path)
+        renpy.notify("已选择 PNG 头像，保存角色卡后生效")
+        renpy.restart_interaction()
 
     def _unique_card_filename(name):
         # 只去掉真正的 .json 后缀；名字里的点（如 "Dr. Smith"）要保留
@@ -268,7 +371,21 @@ init python:
             index += 1
         return candidate
 
-    def use_character_card(filename, message=None):
+    def get_character_greetings(card):
+        """返回角色卡的可用开场白列表：首个正常开场白 + 备用开场白（去重）。"""
+        if not isinstance(card, builtins.dict):
+            return []
+        out = []
+        first = str(card.get("first_message") or "").strip()
+        if first:
+            out.append(first)
+        for raw in (card.get("alternate_greetings") or []):
+            text = str(raw or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out
+
+    def use_character_card(filename, message=None, first_message_override=None):
         """
         使用一张角色卡：把它的 description 设为当前 System Prompt，
         并记录角色名、开场白、头像来源（character_card_file）与当前角色卡文件名。
@@ -282,8 +399,10 @@ init python:
         persistent.prompt_source = "角色卡：" + card["name"]
         persistent.prompt_sync_locked = False
         persistent.character_name = card["name"]
-        persistent.character_first_message = card["first_message"]
+        persistent.character_first_message = (first_message_override if first_message_override is not None
+                                              else card["first_message"])
         persistent.character_card_file = card["filename"]
+        persistent.character_post_history_instructions = card.get("post_history_instructions") or ""
         ## 使用角色卡是明确的“换人设/换提示词”动作：当前正在单聊时立即把
         ## 新提示词提交进会话快照，避免角色名已换、system 还是旧卡的半分裂状态。
         try:
@@ -294,10 +413,33 @@ init python:
         renpy.notify(message or ("已使用角色卡《%s》" % card["name"]))
         renpy.restart_interaction()
 
+    def choose_character_greeting(filename, index):
+        """选用一张角色卡的某个开场白（主开场白或备用开场白）并启用该卡。"""
+        try:
+            card = load_character_card(filename)
+        except Exception as e:
+            renpy.notify("读取角色卡失败：" + str(e))
+            return
+        greetings = get_character_greetings(card)
+        try:
+            idx = int(index)
+        except Exception:
+            idx = -1
+        if idx < 0 or idx >= len(greetings):
+            renpy.notify("找不到该开场白")
+            return
+        chosen = greetings[idx]
+        use_character_card(
+            filename,
+            "已使用角色卡《%s》，并选用第 %d 个开场白（新会话生效）" % (card["name"], idx + 1),
+            first_message_override=chosen,
+        )
+
     def save_character_card_fields(name, tags, description, first_message, filename=""):
         """
         界面动作：保存角色卡（新建或编辑），随后立即设为当前角色卡。
-        编辑已有角色卡时保留导入的扩展字段（creator_notes / character_book 等）与头像。
+        编辑已有角色卡时保留导入的扩展字段（creator_notes / character_book 等）；
+        若编辑器里选择了 PNG 头像，则写入/替换同名 .png 头像。
         """
         raw = {}
         if filename:
@@ -350,7 +492,16 @@ init python:
             return
 
         base = os.path.basename(target)
-        use_character_card(base, "已保存并使用角色卡《%s》" % card["name"])
+        avatar_bytes = get_card_avatar_pending_bytes()
+        avatar_warning = ""
+        if avatar_bytes:
+            if _save_card_avatar(base, avatar_bytes):
+                reset_card_avatar_pending()
+            else:
+                avatar_warning = "；但 PNG 头像写入失败，请检查用户数据目录"
+        else:
+            reset_card_avatar_pending()
+        use_character_card(base, "已保存并使用角色卡《%s》%s" % (card["name"], avatar_warning))
         ## 保存成功才关闭编辑弹窗；失败时保留弹窗，避免丢失已输入内容
         try:
             renpy.hide_screen("character_card_editor")
@@ -402,18 +553,24 @@ init python:
                 return False
             with open(path, "wb") as f:
                 f.write(png_bytes)
+            try:
+                _AVATAR_DISPLAY_CACHE.pop(path, None)
+            except Exception:
+                pass
             return True
         except Exception:
             return False
 
-    def _card_import_embedded_book(card):
+    def _card_import_embedded_book(card, card_filename=""):
         """把角色卡内嵌的 character_book 写入世界书；返回 (added, skipped)。"""
         book = card.get("character_book")
         entries = book.get("entries") if isinstance(book, builtins.dict) else None
         if not isinstance(entries, builtins.list) or not entries:
             return 0, 0
         try:
-            return import_world_info_data({"entries": entries})
+            return import_world_info_data(
+                {"entries": entries}, character=card_filename or card.get("filename") or card.get("name") or ""
+            )
         except Exception:
             return 0, 0
 
@@ -472,7 +629,7 @@ init python:
 
         if png_bytes:
             _save_card_avatar(filename, png_bytes)
-        added, skipped = _card_import_embedded_book(card)
+        added, skipped = _card_import_embedded_book(card, filename)
         msg = "已导入并使用角色卡《%s》" % card["name"]
         if added:
             msg += "，并导入 %d 条内嵌世界书" % added
@@ -582,7 +739,7 @@ screen character_card_library():
                         text_size 19
                         text_color "#bdbdbd"
                         text_hover_color "#ffffff"
-                        action Show("character_card_editor", card=None, filename="")
+                        action [Function(reset_card_avatar_pending), Show("character_card_editor", card=None, filename="")]
                     textbutton "导入 JSON / PNG":
                         text_size 19
                         text_color "#bdbdbd"
@@ -654,6 +811,12 @@ screen character_card_library():
                                             yalign 0.5
                                             hbox:
                                                 spacing 12
+                                                if len(get_character_greetings(card)) > 1:
+                                                    textbutton "开场白":
+                                                        text_size 19
+                                                        text_color "#bdbdbd"
+                                                        text_hover_color "#ffffff"
+                                                        action Show("character_greeting_picker", card=card, filename=card["filename"])
                                                 textbutton "使用":
                                                     text_size 19
                                                     text_color "#bdbdbd"
@@ -663,7 +826,9 @@ screen character_card_library():
                                                     text_size 19
                                                     text_color "#bdbdbd"
                                                     text_hover_color "#ffffff"
-                                                    action Show("character_card_editor", card=card, filename=card["filename"])
+                                                    action [Function(reset_card_avatar_pending), Show("character_card_editor", card=card, filename=card["filename"])]
+                                            hbox:
+                                                spacing 12
                                                 textbutton "导出 PNG":
                                                     text_size 19
                                                     text_color "#4caf50"
@@ -689,6 +854,93 @@ screen character_card_library():
 
 
 ## ---------------------------------------------------------------------------
+## 备用开场白选择
+## ---------------------------------------------------------------------------
+
+screen character_greeting_picker(card=None, filename=""):
+    modal True
+    zorder 225
+
+    add "#121212"
+
+    $ _card = card or {}
+    $ _greetings = get_character_greetings(_card)
+    $ _card_name = _card.get("name") or "未命名"
+    $ _fn = filename or _card.get("filename") or ""
+
+    frame:
+        xalign 0.5
+        yalign 0.5
+        xsize 1120
+        background "#1e1e1e"
+        xpadding 32
+        ypadding 24
+
+        vbox:
+            spacing 8
+            xfill True
+
+            text "选择开场白" color "#4caf50" size 32 bold True
+            text escape_ui_text("角色卡《" + _card_name + "》共 " + str(len(_greetings)) + " 个开场白。选择后会同时使用这张角色卡；当前进行中的会话不会被替换开场白，新开场白在开始新会话时生效。") color "#aaaaaa" size 16 substitute False
+
+            frame:
+                background "#2a2a2a"
+                xfill True
+                ysize 560
+                xpadding 12
+                ypadding 10
+
+                viewport:
+                    mousewheel True
+                    draggable True
+                    scrollbars "vertical"
+                    xfill True
+                    ysize 540
+
+                    vbox:
+                        spacing 10
+                        xfill True
+
+                        if not _greetings:
+                            text "这张角色卡还没有填写开场白。" color "#888888" size 20
+                        else:
+                            for gi, greeting in enumerate(_greetings):
+                                frame:
+                                    background "#242424"
+                                    xfill True
+                                    xpadding 14
+                                    ypadding 10
+
+                                    hbox:
+                                        spacing 16
+                                        vbox:
+                                            xsize 830
+                                            spacing 4
+                                            text ("主开场白" if gi == 0 else "备用开场白 %d" % gi) color ("#8fd694" if gi == 0 else "#e0b252") size 16 bold True
+                                            $ _gprev = greeting[:260] + ("…" if len(greeting) > 260 else "")
+                                            text escape_ui_text(_gprev) color "#dddddd" size 18 line_spacing 3 substitute False
+                                            text ("%d 字" % len(greeting)) color "#777777" size 13
+                                        textbutton ("使用此开场白"):
+                                            yalign 0.5
+                                            text_size 18
+                                            text_color "#4caf50"
+                                            text_hover_color "#ffffff"
+                                            action [Function(choose_character_greeting, _fn, gi), Hide("character_greeting_picker"), Hide("character_card_library")]
+
+            hbox:
+                xfill True
+                spacing 20
+                text "主开场白始终是第一个选项；备用开场白来自角色卡的 alternate_greetings。" color "#888888" size 14 yalign 0.5
+                textbutton "返回":
+                    xalign 1.0
+                    yalign 0.5
+                    text_size 22
+                    text_color "#ffffff"
+                    text_hover_color "#4caf50"
+                    action Hide("character_greeting_picker")
+
+
+## ---------------------------------------------------------------------------
 ## 角色卡编辑界面
 ## ---------------------------------------------------------------------------
 
@@ -697,6 +949,7 @@ screen character_card_editor(card=None, filename=""):
     zorder 220
 
     add "#121212"
+    on "show" action Function(reset_card_avatar_pending)
 
     default c_name = (card or {}).get("name", "")
     default c_tags = "，".join((card or {}).get("tags", []))
@@ -720,7 +973,36 @@ screen character_card_editor(card=None, filename=""):
             xsize 1168
 
             text ("编辑角色卡" if filename else "新建角色卡") color "#4caf50" size 32 bold True
-            text "必填：名称 + System Prompt；开场白可留空（留空则开始时由模型生成）。点击输入区域即可输入。" color "#aaaaaa" size 17
+            text "必填：名称 + System Prompt；开场白可留空（留空则开始时由模型生成）。可导入 PNG 作为头像。" color "#aaaaaa" size 17
+
+            $ c_avatar_pending = get_card_avatar_pending_bytes()
+            $ c_avatar_preview = get_card_avatar_pending_displayable(64) if c_avatar_pending else (get_character_avatar_displayable(filename, 64) if filename else None)
+            hbox:
+                spacing 14
+                fixed:
+                    xysize (64, 64)
+                    yalign 0.5
+                    if c_avatar_preview is not None:
+                        add c_avatar_preview
+                    else:
+                        add "ui/avatar_ai.png"
+                        text escape_ui_text((c_name or "A").strip()[:1] or "A") style "st_avatar_text" xalign 0.5 yalign 0.5 substitute False
+                vbox:
+                    spacing 3
+                    yalign 0.5
+                    text "头像（可选，PNG）" color "#bdbdbd" size 18
+                    text "选择 PNG 后先预览；保存角色卡时才写入或替换头像。" color "#888888" size 15
+                    hbox:
+                        spacing 14
+                        textbutton "导入 PNG 头像":
+                            text_size 18
+                            text_color "#bdbdbd"
+                            text_hover_color "#8fd694"
+                            action Function(choose_character_card_avatar_png)
+                        if c_avatar_pending:
+                            text escape_ui_text("待保存：" + get_card_avatar_pending_name()) color "#8fd694" size 15 yalign 0.5 substitute False
+                        elif filename and c_avatar_preview is not None:
+                            text "当前头像" color "#888888" size 15 yalign 0.5
 
             text "名称" color "#bdbdbd" size 18
             frame:
@@ -844,4 +1126,4 @@ screen character_card_editor(card=None, filename=""):
                     text_size 24
                     text_color "#bdbdbd"
                     text_hover_color "#ffffff"
-                    action Hide("character_card_editor")
+                    action [Function(reset_card_avatar_pending), Hide("character_card_editor")]

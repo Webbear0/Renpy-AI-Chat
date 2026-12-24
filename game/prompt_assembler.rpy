@@ -499,6 +499,8 @@ init python:
         active_entries = [e for e in cfg.get("entries", []) if e.get("enabled", True)]
         user = getattr(store, "player_name", "") or "冒险者"
         char = getattr(persistent, "character_name", "") or "AI"
+        char_card = getattr(persistent, "character_card_file", "") or ""
+        post_history = getattr(persistent, "character_post_history_instructions", "") or ""
         summary_active, summary_text, summary_count = _pa_summary_state(messages)
 
         system_items = []
@@ -524,6 +526,13 @@ init python:
 
         system_items.sort(key=lambda x: (x[0], x[1]))
         system_content = "\n\n".join(x[2] for x in system_items).strip()
+        try:
+            post_block = build_character_post_history_block(messages)
+        except Exception:
+            post_block = ""
+        if post_block:
+            ## 兼容只接受单一 leading system 的 API：并入唯一 system 的末段。
+            system_content = (system_content + "\n\n" + post_block).strip() if system_content else post_block
 
         raw_msgs = list(messages or [])
         start_index = 0
@@ -613,7 +622,8 @@ init python:
         try:
             wi_state = (bool(persistent.world_info_enabled),
                         persistent.world_info_scan_depth,
-                        persistent.world_info_budget)
+                        persistent.world_info_budget,
+                        getattr(persistent, "world_info_recursion_depth", 2))
         except Exception:
             wi_state = None
         try:
@@ -628,7 +638,7 @@ init python:
         except Exception:
             limit = 0
             prompt_budget = 0
-        return repr((cfg, user, char, summary, summary_count, persona, sp, wi_mtime, wi_state, msg_sig, limit, prompt_budget))
+        return repr((cfg, user, char, char_card, post_history, summary, summary_count, persona, sp, wi_mtime, wi_state, msg_sig, limit, prompt_budget))
 
     def get_prompt_assembler_preview():
         """返回组装器预览快照；设置未变化时复用缓存，点「刷新预览」后重建。"""

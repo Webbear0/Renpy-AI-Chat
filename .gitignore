@@ -2,11 +2,9 @@
 /game/saves
 /game/cache
 
-# 玩家自己的提示词文件不应被误提交进仓库（同目录的 README.txt 仍会保留）。
-/prompts/*.md
-/prompts/*.markdown
-/prompts/*.MD
-/prompts/*.MARKDOWN
+# 玩家自己的提示词/世界书文件不应被误提交进仓库；只保留目录说明。
+/prompts/*
+!/prompts/README.txt
 
 # Compiled script files. These are important for saving, and so should
 # be preserved by developer and build systems after the game has been released.

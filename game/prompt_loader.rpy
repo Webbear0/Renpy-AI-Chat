@@ -20,6 +20,7 @@ default persistent.prompt_sync_locked = False
 default persistent.character_name = "AI"
 default persistent.character_first_message = ""
 default persistent.character_card_file = ""
+default persistent.character_post_history_instructions = ""
 
 # 预设内容预留：目前为空，界面只显示占位说明
 define PROMPT_PRESETS = []
@@ -383,6 +384,7 @@ init python:
         persistent.character_name = "AI"
         persistent.character_first_message = ""
         persistent.character_card_file = ""
+        persistent.character_post_history_instructions = ""
 
     def reset_character_identity_for_draft():
         """草稿操作只改设置；当前单聊里要等“应用到当前游戏”才换角色身份。
